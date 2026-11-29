@@ -1,0 +1,12 @@
+# secrets / personal settings
+groq_key*
+*_key.txt
+mobile_token*
+glossary.json
+.env
+# runtime
+cache/
+logs/
+models/
+__pycache__/
+*.pyc
