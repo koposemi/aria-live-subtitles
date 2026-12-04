@@ -69,6 +69,8 @@ MERGE_GAP_SEC = 0.6        # pieces closer than this may belong to one sentence
 FAST_AHEAD_SEC = 45.0      # less ready than this -> fast 600M translation
 UPGRADE_AHEAD_SEC = 90.0   # more ready than this -> spend time re-translating with 1.3B
 UPGRADE_BATCH = 4
+JA_RETRY_BATCH = 20        # lines left in Japanese (Groq failed) translated again per try
+JA_RETRY_SEC = 60.0        # wait between tries while Groq keeps failing
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 MODELS_DIR = PROJECT_ROOT / "models"
@@ -483,6 +485,7 @@ class Job:
     playback_anchor: Optional[float] = None
     stream_retry_at: float = 0.0
     restart_stream: bool = False
+    ja_retry_at: float = 0.0        # monotonic time to retry lines left in Japanese
     work_range: Optional[tuple[float, float]] = None
     work_started_at: float = 0.0
     last_poll: float = field(default_factory=time.time)
@@ -780,7 +783,8 @@ class JobManager:
                 return None
             job = Job(video_id, status=d.get("status", "done"), duration=d.get("duration", 0.0),
                       cues=d.get("cues", []), covered=d.get("covered", []))
-            if job.status != "done" or any(c.get("q") == "fast" for c in job.cues):
+            # "ja" = translation failed and the Japanese line was kept: translate it again.
+            if job.status != "done" or any(c.get("q") in ("fast", "ja") for c in job.cues):
                 job.status = "queued"  # resume: audio is downloaded again, covered parts skipped
             info(f"YouTubeSubs: loaded cache for {video_id} ({len(job.cues)} cues, {job.status})")
             return job
@@ -1191,6 +1195,14 @@ class JobManager:
 
     def _stream_buffer(self, job: Job, first: int, last: int, duration: int,
                        restart: bool) -> StreamAudioBuffer:
+        # The player handed over a new stream URL (its signed URL expired, or it switched
+        # streams): drop buffers of the old URL, including an old 401/403 denial.
+        for name in ("stream_audio", "seek_audio"):
+            old = getattr(job, name)
+            if old is not None and old.source != job.stream_input:
+                old.close()
+                setattr(job, name, None)
+                info(f"YouTubeSubs: {job.video_id} dropped audio of the previous stream URL")
         primary = job.stream_audio
         seek = job.seek_audio
         downloaded = primary.received_through() if primary else 0.0
@@ -1277,6 +1289,8 @@ class JobManager:
         if hq and ahead >= UPGRADE_AHEAD_SEC and self._upgrade(job, near_viewer=True):
             return
         start = job.next_start()
+        if (start is None or ahead >= FAST_AHEAD_SEC) and self._retry_untranslated(job):
+            return
         if start is None:
             if hq and self._upgrade(job, near_viewer=False):
                 return
@@ -1284,6 +1298,11 @@ class JobManager:
                 complete = bool(len(job.covered) == 1 and job.covered[0][0] <= 0.05
                                 and job.covered[0][1] >= job.duration - 0.05)
                 job.status = ("done" if complete else "ready") if job.next_start() is None else "processing"
+                if self.engines.cloud and any(c.get("q") == "ja" for c in job.cues):
+                    # Lines still in Japanese: keep the job alive (while watched) and try
+                    # Groq again when the retry time comes.
+                    job.status = "processing"
+                    job.stream_retry_at = max(job.stream_retry_at, job.ja_retry_at)
                 job.message = ""
                 job.work_range = None
                 job.window_audio = None
@@ -1296,6 +1315,35 @@ class JobManager:
             info(f"YouTubeSubs: {job.video_id} {job.status} ({len(job.cues)} cues)")
             return
         self._process_window(job, start, use_hq=hq and ahead >= FAST_AHEAD_SEC)
+
+    def _retry_untranslated(self, job: Job) -> bool:
+        """Translate again lines kept in Japanese after Groq failed. Returns True if any got Korean.
+
+        Nearest to the viewer first. When Groq still fails, waits JA_RETRY_SEC before the next try.
+        """
+        if not self.engines.cloud or time.monotonic() < job.ja_retry_at:
+            return False
+        with job.lock:
+            todo = [c for c in job.cues if c.get("q") == "ja"]
+            if not todo:
+                return False
+            todo = sorted(todo, key=lambda c: (c["s"] < job.want_pos - 1.0, abs(c["s"] - job.want_pos)))
+            todo = sorted(todo[:JA_RETRY_BATCH], key=lambda c: c["s"])
+            before = [c for c in job.cues if c["s"] < todo[0]["s"] and c.get("q") != "ja"]
+            context = [(c["ja"], c.get("ko", "")) for c in before[-3:]]
+        kos, tags = self.engines.translate_lines([c["ja"] for c in todo], context)
+        fixed = {(c["s"], c["ja"]): ko for c, ko, q in zip(todo, kos, tags) if q == "llm" and ko}
+        if not fixed:
+            job.ja_retry_at = time.monotonic() + JA_RETRY_SEC
+            return False
+        with job.lock:
+            for c in job.cues:
+                ko = fixed.get((c["s"], c["ja"]))
+                if ko is not None and c.get("q") == "ja":
+                    c["ko"], c["q"] = ko, "llm"
+        self._save(job)
+        info(f"YouTubeSubs: {job.video_id}: translated {len(fixed)} lines left in Japanese")
+        return True
 
     def _upgrade(self, job: Job, near_viewer: bool) -> bool:
         """Re-translate a few fast (600M) cues with the 1.3B model. Returns False if none left."""
@@ -1821,6 +1869,13 @@ def _install_exit_cleanup() -> None:
 
 def main() -> None:
     resume_session = os.environ.pop("ARIA_RESUME_SESSION", "") == "1"
+    # Take the port first: if another server is already running, leave its files alone
+    # (no start-up cleanup, no exit cleanup) and quit.
+    try:
+        server = ThreadingHTTPServer((HOST, PORT), Handler)   # requests wait until serve_forever
+    except OSError as e:
+        print(f"포트 {PORT}를 열 수 없습니다. 서버가 이미 실행 중인지 확인하세요. ({e})")
+        sys.exit(1)
     removed, freed = (0, 0) if resume_session else cleanup_session_files(keep_current_log=True)
     if removed:
         info(f"YouTubeSubs: removed {removed} leftover files ({freed / 1e6:.1f} MB) from the last session")
@@ -1830,11 +1885,6 @@ def main() -> None:
     manager = JobManager(engines)
     Handler.manager = manager
     Handler.token = load_access_token()
-    try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
-    except OSError as e:
-        print(f"포트 {PORT}를 열 수 없습니다. 서버가 이미 실행 중인지 확인하세요. ({e})")
-        sys.exit(1)
     print("=" * 60)
     print(" ARIA 영상 자막 서버 (유튜브 + yt-dlp 지원 사이트)")
     print(f" http://127.0.0.1:{PORT}  (이 창을 닫으면 서버가 꺼집니다)")
