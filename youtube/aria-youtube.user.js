@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막 (PC 서버 연동)
 // @namespace    aria-subtitles
-// @version      3.5.2
+// @version      3.5.3
 // @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -307,7 +307,7 @@
     clearTimeout(g.timer);
     const video = findVideo();
     if (video) {
-      if (g.state === "hold") video.playbackRate = g.rate;
+      if (g.state === "hold" || g.held) video.playbackRate = g.rate;
       if (g.state === "seek" && apply) video.currentTime = g.target;
     }
     g = null;
@@ -340,7 +340,15 @@
         if (Math.abs(dx) > Math.abs(dy) * 1.5) { clearTimeout(g.timer); g.state = "seek"; }
         else { endGesture(false); return; }          // vertical: let the page scroll
       }
-      if (g.state === "hold") { ev.preventDefault(); ev.stopPropagation(); return; }
+      if (g.state === "hold") {
+        ev.preventDefault(); ev.stopPropagation();
+        // dragging sideways while holding: keep 2x and seek from here
+        if (Math.abs(dx) < 14 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+        const hv = findVideo();
+        if (!hv) { endGesture(false); return; }
+        g.state = "seek"; g.held = true; g.x = t.clientX; g.start = hv.currentTime; g.target = g.start;
+        return;
+      }
       const video = findVideo();
       if (!video) { endGesture(false); return; }
       ev.preventDefault();
@@ -354,7 +362,7 @@
     const finish = (ev) => {
       if (!g) return;
       const moved = g.state !== "pending";
-      const wasHold = g.state === "hold";
+      const wasHold = g.state === "hold" || !!g.held;
       endGesture(ev.type === "touchend");
       if (moved) {
         ev.preventDefault();           // not a tap: keep the player from pausing
