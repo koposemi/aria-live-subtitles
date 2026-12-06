@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막 (PC 서버 연동)
 // @namespace    aria-subtitles
-// @version      3.5.3
+// @version      3.5.4
 // @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -313,13 +313,13 @@
     g = null;
   }
   if (!isYouTube) {
-    document.addEventListener("touchstart", (ev) => {
+    window.addEventListener("touchstart", (ev) => {
       endGesture(false);
       const video = findVideo();
       if (!video || ev.touches.length !== 1 || adPlaying()) return;
       const t = ev.touches[0], r = video.getBoundingClientRect();
-      if (t.clientX < r.left + r.width * 0.06 || t.clientX > r.right - r.width * 0.06) return;   // edges: ARIA buttons
-      if (t.clientY < r.top + r.height * 0.12 || t.clientY > r.top + r.height * 0.78) return;     // top / control bar
+      if (t.clientX < r.left || t.clientX > r.right || t.clientY < r.top || t.clientY > r.bottom) return;   // outside the picture
+      if (t.clientY > r.bottom - Math.min(70, r.height * 0.15)) return;                                    // the player's own seek bar
       if (root.contains(ev.target)) return;
       g = { x: t.clientX, y: t.clientY, start: video.currentTime, rate: video.playbackRate,
             state: "pending", target: video.currentTime, w: Math.max(200, r.width) };
@@ -332,7 +332,7 @@
       }, HOLD_MS);
     }, { capture: true, passive: true });
 
-    document.addEventListener("touchmove", (ev) => {
+    window.addEventListener("touchmove", (ev) => {
       if (!g || ev.touches.length !== 1) return;
       const t = ev.touches[0], dx = t.clientX - g.x, dy = t.clientY - g.y;
       if (g.state === "pending") {
@@ -370,8 +370,8 @@
         badgeText(wasHold ? "원래 속도" : "이동", 800);
       }
     };
-    document.addEventListener("touchend", finish, { capture: true, passive: false });
-    document.addEventListener("touchcancel", finish, { capture: true, passive: false });
+    window.addEventListener("touchend", finish, { capture: true, passive: false });
+    window.addEventListener("touchcancel", finish, { capture: true, passive: false });
   } else {
     rateBtn.style.display = "none";
   }
