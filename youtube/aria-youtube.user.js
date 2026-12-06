@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막 (PC 서버 연동)
 // @namespace    aria-subtitles
-// @version      3.4.0
+// @version      3.5.0
 // @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -233,15 +233,41 @@
     }
   }, true);
 
+  // ------------------------------------------------------------------ show buttons on tap
+  // The ON/OFF and speed buttons stay out of the picture, like a player's own controls: they
+  // appear when the picture is tapped (and while paused) and fade away after a few seconds.
+  const CONTROLS_SHOW_MS = 3500;
+  let controlsUntil = performance.now() + CONTROLS_SHOW_MS;     // also shown when the video appears
+  const showControls = () => { controlsUntil = performance.now() + CONTROLS_SHOW_MS; };
+  for (const type of ["pointerdown", "touchstart", "mousemove"]) {
+    document.addEventListener(type, (ev) => {
+      const video = findVideo();
+      if (!video) return;
+      const r = video.getBoundingClientRect();
+      const p = ev.touches && ev.touches[0] ? ev.touches[0] : ev;
+      if (p.clientX >= r.left && p.clientX <= r.right && p.clientY >= r.top && p.clientY <= r.bottom) showControls();
+    }, { capture: true, passive: true });
+  }
+  document.addEventListener("pause", showControls, true);
+  document.addEventListener("play", showControls, true);
+  function paintControls(video) {
+    const show = performance.now() < controlsUntil || !!video.paused || (g && g.state !== "pending");
+    for (const el of [toggle, rateBtn]) {
+      el.style.transition = "opacity .25s";
+      el.style.opacity = show ? ".75" : "0";
+      el.style.pointerEvents = show ? "auto" : "none";    // hidden buttons can't be hit by accident
+    }
+  }
+
   // ------------------------------------------------------------------ touch gestures
   // Like Samsung Internet's video player, on any site except YouTube (which has its own):
   //   - drag left/right on the picture: move through the video (applied when you let go);
   //   - press and hold: 2x while held;
-  //   - the speed button under the subtitle ON/OFF button: 1x > 1.5x > 2x > 3x > 0.5x.
+  //   - the speed button under the subtitle ON/OFF button: 1x > 1.25x > 1.5x > 1.75x > 2x.
   // Only the middle of the picture reacts, so the player's own control bar keeps working.
   const SEEK_SPAN_SEC = 120;     // dragging across the whole picture moves this many seconds
   const HOLD_MS = 450, HOLD_RATE = 2;
-  const RATES = [1, 1.5, 2, 3, 0.5];
+  const RATES = [1, 1.25, 1.5, 1.75, 2];
   const rateBtn = document.createElement("div");
   rateBtn.style.cssText = [
     "position:absolute;right:6px;top:calc(50% + 31px);width:46px;height:28px;border-radius:14px;",
@@ -414,6 +440,7 @@
     // Turned off (or nothing fetched yet): only the ON/OFF button stays on screen.
     toggle.style.display = adPlaying() ? "none" : "flex";
     if (!isYouTube) rateBtn.style.display = adPlaying() ? "none" : "flex";
+    paintControls(video);
     if (!enabled || !currentKey) {
       line.style.display = "none";
       if (!(badgeHideAt && performance.now() < badgeHideAt)) badge.style.display = "none";
