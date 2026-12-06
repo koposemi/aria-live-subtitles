@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막 (PC 서버 연동)
 // @namespace    aria-subtitles
-// @version      3.3.0
+// @version      3.4.0
 // @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -233,6 +233,112 @@
     }
   }, true);
 
+  // ------------------------------------------------------------------ touch gestures
+  // Like Samsung Internet's video player, on any site except YouTube (which has its own):
+  //   - drag left/right on the picture: move through the video (applied when you let go);
+  //   - press and hold: 2x while held;
+  //   - the speed button under the subtitle ON/OFF button: 1x > 1.5x > 2x > 3x > 0.5x.
+  // Only the middle of the picture reacts, so the player's own control bar keeps working.
+  const SEEK_SPAN_SEC = 120;     // dragging across the whole picture moves this many seconds
+  const HOLD_MS = 450, HOLD_RATE = 2;
+  const RATES = [1, 1.5, 2, 3, 0.5];
+  const rateBtn = document.createElement("div");
+  rateBtn.style.cssText = [
+    "position:absolute;right:6px;top:calc(50% + 31px);width:46px;height:28px;border-radius:14px;",
+    "display:flex;align-items:center;justify-content:center;font:700 12px/1 sans-serif;color:#fff;",
+    "pointer-events:auto;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;",
+    "opacity:.6;border:2px solid rgba(255,255,255,.7);background:rgba(60,60,60,.75);",
+  ].join("");
+  rateBtn.textContent = "1x";
+  root.append(rateBtn);
+  for (const type of ["pointerdown", "pointerup", "touchstart", "touchend", "mousedown", "mouseup", "dblclick"]) {
+    rateBtn.addEventListener(type, (ev) => { ev.stopPropagation(); }, true);
+  }
+  rateBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    const video = findVideo();
+    if (!video) return;
+    const i = RATES.findIndex((r) => Math.abs(r - video.playbackRate) < 0.01);
+    video.playbackRate = RATES[(i + 1) % RATES.length];
+  }, true);
+  document.addEventListener("ratechange", () => {
+    const v = findVideo();
+    if (v) rateBtn.textContent = (Math.round(v.playbackRate * 100) / 100) + "x";
+  }, true);
+
+  const fmtTime = (s) => {
+    s = Math.max(0, Math.round(s));
+    const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = s % 60;
+    return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
+  };
+  let g = null;   // the touch being followed: { x, y, start, rate, state, timer, target, w }
+  function endGesture(apply) {
+    if (!g) return;
+    clearTimeout(g.timer);
+    const video = findVideo();
+    if (video) {
+      if (g.state === "hold") video.playbackRate = g.rate;
+      if (g.state === "seek" && apply) video.currentTime = g.target;
+    }
+    g = null;
+  }
+  if (!isYouTube) {
+    document.addEventListener("touchstart", (ev) => {
+      endGesture(false);
+      const video = findVideo();
+      if (!video || ev.touches.length !== 1 || adPlaying()) return;
+      const t = ev.touches[0], r = video.getBoundingClientRect();
+      if (t.clientX < r.left + r.width * 0.06 || t.clientX > r.right - r.width * 0.06) return;   // edges: ARIA buttons
+      if (t.clientY < r.top + r.height * 0.12 || t.clientY > r.top + r.height * 0.78) return;     // top / control bar
+      if (root.contains(ev.target)) return;
+      g = { x: t.clientX, y: t.clientY, start: video.currentTime, rate: video.playbackRate,
+            state: "pending", target: video.currentTime, w: Math.max(200, r.width) };
+      g.timer = setTimeout(() => {
+        if (g && g.state === "pending") {
+          g.state = "hold";
+          video.playbackRate = HOLD_RATE;
+          badgeText(HOLD_RATE + "배속 (누르는 동안)", 3600000);
+        }
+      }, HOLD_MS);
+    }, { capture: true, passive: true });
+
+    document.addEventListener("touchmove", (ev) => {
+      if (!g || ev.touches.length !== 1) return;
+      const t = ev.touches[0], dx = t.clientX - g.x, dy = t.clientY - g.y;
+      if (g.state === "pending") {
+        if (Math.abs(dx) < 14 && Math.abs(dy) < 14) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.5) { clearTimeout(g.timer); g.state = "seek"; }
+        else { endGesture(false); return; }          // vertical: let the page scroll
+      }
+      if (g.state === "hold") { ev.preventDefault(); ev.stopPropagation(); return; }
+      const video = findVideo();
+      if (!video) { endGesture(false); return; }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const dur = video.duration || 0;
+      g.target = Math.min(Math.max(0, g.start + dx / g.w * SEEK_SPAN_SEC), dur > 0 ? Math.max(0, dur - 1) : 1e9);
+      const diff = Math.round(g.target - g.start);
+      badgeText((diff >= 0 ? "▶▶ +" : "◀◀ ") + diff + "초  " + fmtTime(g.target), 1500);
+    }, { capture: true, passive: false });
+
+    const finish = (ev) => {
+      if (!g) return;
+      const moved = g.state !== "pending";
+      const wasHold = g.state === "hold";
+      endGesture(ev.type === "touchend");
+      if (moved) {
+        ev.preventDefault();           // not a tap: keep the player from pausing
+        ev.stopPropagation();
+        badgeText(wasHold ? "원래 속도" : "이동", 800);
+      }
+    };
+    document.addEventListener("touchend", finish, { capture: true, passive: false });
+    document.addEventListener("touchcancel", finish, { capture: true, passive: false });
+  } else {
+    rateBtn.style.display = "none";
+  }
+
   // Tell the server to stop working on this video now (it would otherwise go on
   // for up to a minute after the last request).
   function stopServerWork() {
@@ -307,6 +413,7 @@
 
     // Turned off (or nothing fetched yet): only the ON/OFF button stays on screen.
     toggle.style.display = adPlaying() ? "none" : "flex";
+    if (!isYouTube) rateBtn.style.display = adPlaying() ? "none" : "flex";
     if (!enabled || !currentKey) {
       line.style.display = "none";
       if (!(badgeHideAt && performance.now() < badgeHideAt)) badge.style.display = "none";
