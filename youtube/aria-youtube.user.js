@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막 (PC 서버 연동)
 // @namespace    aria-subtitles
-// @version      3.5.0
+// @version      3.5.1
 // @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -39,6 +39,9 @@
   let TOKEN = store.get("token", "") || (placeholder(INSTALLED_TOKEN) ? "" : INSTALLED_TOKEN);
   // Display mode: 0 = 한국어, 1 = 일본어+한국어. On/off is the round button on the video.
   let mode = store.get("mode", 0);
+  // v3.5.1: show Korean only. A saved "Japanese + Korean" choice from before is reset once;
+  // after that, tapping the status badge still switches it.
+  if (store.get("modeReset", 0) < 1) { mode = 0; store.set("mode", 0); store.set("modeReset", 1); }
   let enabled = store.get("enabled", true);
   if (mode === 2) { mode = 0; enabled = false; store.set("mode", 0); store.set("enabled", false); }
   let scale = store.get("scale", 1.0);
@@ -236,7 +239,7 @@
   // ------------------------------------------------------------------ show buttons on tap
   // The ON/OFF and speed buttons stay out of the picture, like a player's own controls: they
   // appear when the picture is tapped (and while paused) and fade away after a few seconds.
-  const CONTROLS_SHOW_MS = 3500;
+  const CONTROLS_SHOW_MS = 3400;   // then fade out slowly (1 s)
   let controlsUntil = performance.now() + CONTROLS_SHOW_MS;     // also shown when the video appears
   const showControls = () => { controlsUntil = performance.now() + CONTROLS_SHOW_MS; };
   for (const type of ["pointerdown", "touchstart", "mousemove"]) {
@@ -253,7 +256,7 @@
   function paintControls(video) {
     const show = performance.now() < controlsUntil || !!video.paused || (g && g.state !== "pending");
     for (const el of [toggle, rateBtn]) {
-      el.style.transition = "opacity .25s";
+      el.style.transition = show ? "opacity .15s" : "opacity 1s";
       el.style.opacity = show ? ".75" : "0";
       el.style.pointerEvents = show ? "auto" : "none";    // hidden buttons can't be hit by accident
     }

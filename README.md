@@ -63,6 +63,17 @@ Termux를 다시 열면 서버가 켜집니다. Firefox에서 `http://127.0.0.1:
 cd ~/aria-live && git pull
 ```
 
+## 이전 버전으로 되돌리기
+
+버전마다 태그가 있습니다 (`v3.3.0` → `v3.3.1` → `v3.4.0` → `v3.5.0` → `v3.5.1`).
+
+```bash
+cd ~/aria-live
+git tag                  # 버전 목록
+git checkout v3.5.0      # 그 버전으로 (서버 재시작 필요, 브라우저 스크립트는 다시 설치)
+git checkout main        # 최신으로 복귀
+```
+
 ## 라이선스
 
 MIT
