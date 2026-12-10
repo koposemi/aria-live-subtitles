@@ -50,6 +50,10 @@ PORT = int(os.environ.get("ARIA_PORT", "8765"))
 DECODE_MODE = "full" if os.environ.get("ARIA_DECODE_MODE") == "full" else "window"
 FILE_IDLE_DELETE_SEC = 30 * 60   # window mode: delete a kept audio file unused this long
 TOKEN_FILE = Path.home() / ".config" / "realtime-subtitles" / "mobile_token.txt"
+# Extra tokens for other people (one per line, "token  # name"). Delete a line and that person
+# is locked out at once, without touching anybody else's script. See guest.sh.
+GUEST_FILE = TOKEN_FILE.with_name("guest_tokens.txt")
+_guest_cache = (None, frozenset())
 CUE_WINDOW_BEHIND = 30.0    # with ?win=1 only cues near the viewer are sent
 CUE_WINDOW_AHEAD = 300.0
 # Subtitles only for phones/tablets: PC browsers get "disabled" and cost no recognition or
@@ -1536,6 +1540,23 @@ def load_access_token() -> str:
     return token
 
 
+def guest_tokens() -> frozenset:
+    """The tokens listed in GUEST_FILE (re-read whenever the file changes)."""
+    global _guest_cache
+    try:
+        mtime = GUEST_FILE.stat().st_mtime_ns
+        if _guest_cache[0] != mtime:
+            found = set()
+            for line in GUEST_FILE.read_text(encoding="utf-8").splitlines():
+                tok = line.split("#", 1)[0].strip()
+                if re.fullmatch(r"[A-Za-z0-9_-]{12,64}", tok):
+                    found.add(tok)
+            _guest_cache = (mtime, frozenset(found))
+    except OSError:
+        return frozenset()
+    return _guest_cache[1]
+
+
 def lan_addresses() -> list:
     """Private IPv4 addresses phones can reach this PC at, the default-route one first.
 
@@ -1605,10 +1626,20 @@ class Handler(BaseHTTPRequestHandler):
         import hmac
         if self.client_address[0] in ("127.0.0.1", "::1"):
             return True
-        given = (query.get("k") or [""])[0] or self.headers.get("X-ARIA-Token", "")
-        return bool(self.token) and hmac.compare_digest(given.encode(), self.token.encode())
+        return bool(self._valid_token(query))
 
-    def _userscript(self) -> None:
+    def _valid_token(self, query: dict) -> str:
+        """The token this request carries if it is the main one or a guest token, else ''."""
+        import hmac
+        given = (query.get("k") or [""])[0] or self.headers.get("X-ARIA-Token", "")
+        if not given:
+            return ""
+        ok = False
+        for tok in ((self.token,) if self.token else ()) + tuple(guest_tokens()):
+            ok |= hmac.compare_digest(given.encode(), tok.encode())     # no early exit
+        return given if ok else ""
+
+    def _userscript(self, query: Optional[dict] = None) -> None:
         try:
             body = USERSCRIPT_PATH.read_text(encoding="utf-8")
         except OSError:
@@ -1618,11 +1649,12 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[A-Za-z0-9.\-]+(?::\d{1,5})?|\[[0-9a-fA-F:]+\](?::\d{1,5})?", host):
             host = f"127.0.0.1:{PORT}"
         loopback = self.client_address[0] in ("127.0.0.1", "::1")
+        token = self._valid_token(query or {}) or self.token     # a guest gets the script with their own token
         if EXTRA_MATCH:
             extra = "".join(f"// @match        {m}\n" for m in EXTRA_MATCH)
             body = body.replace("// @run-at", extra + "// @run-at", 1)
         body = (body.replace("__ARIA_SERVER__", f"http://{host}")
-                    .replace("__ARIA_TOKEN__", "" if loopback else self.token)
+                    .replace("__ARIA_TOKEN__", "" if loopback else token)
                     .replace("__ARIA_CONNECT_HOST__", host.rsplit(":", 1)[0].strip("[]")))
         data = body.encode("utf-8")
         self.send_response(200)
@@ -1740,7 +1772,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ("/aria.user.js", "/aria-youtube.user.js"):
             # Opening this in the browser lets Tampermonkey / Userscripts install the script,
             # preconfigured with this server's address (and the token for Wi-Fi devices).
-            self._userscript()
+            self._userscript(parse_qs(url.query))
             return
         self._json(404, {"error": "not found"})
 
@@ -1909,6 +1941,7 @@ def main() -> None:
             print(f"   http://{a}:{PORT}/aria.user.js?k={Handler.token}")
         print(" (토큰이 들어 있는 주소이니 다른 사람과 공유하지 마세요)")
         print(f" 토큰 초기화: {TOKEN_FILE} 파일을 지우고 서버를 다시 켜세요")
+        print(" 멀리 있는 친구에게 주려면: bash guest.sh 이름 <내 Tailscale 주소>  (README의 '원격으로 쓰기' 참고)")
     if os.environ.get("ARIA_NO_ADB") != "1":
         threading.Thread(target=_adb_reverse_loop, daemon=True, name="YouTubeSubs_ADB").start()
     info(f"YouTubeSubs: audio decode mode = {DECODE_MODE}")
