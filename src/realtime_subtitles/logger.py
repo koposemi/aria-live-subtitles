@@ -1,5 +1,9 @@
-"""Small logging helper: console (INFO+) and one log file per run (DEBUG+) in <project>/logs."""
+"""Small logging helper: one log file per run (DEBUG+) in <project>/logs.
+
+The console stays quiet (the server prints only on/off); ARIA_VERBOSE=1 shows INFO+ there too.
+"""
 import logging
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,7 +36,7 @@ def get_logger() -> logging.Logger:
     if not _logger.handlers:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
         console = logging.StreamHandler(sys.stdout)
-        console.setLevel(logging.INFO)
+        console.setLevel(logging.INFO if os.environ.get("ARIA_VERBOSE") == "1" else logging.CRITICAL + 1)
         console.setFormatter(fmt)
         _logger.addHandler(console)
         try:

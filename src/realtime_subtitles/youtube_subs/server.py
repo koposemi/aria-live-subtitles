@@ -1718,7 +1718,8 @@ def main() -> None:
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)   # requests wait until serve_forever
     except OSError as e:
-        print(f"자막 서버가 이미 켜져 있거나 포트 {PORT}를 다른 프로그램이 쓰고 있습니다. ({e})")
+        print("자막 서버가 이미 켜져 있습니다")
+        info(f"YouTubeSubs: port {PORT} in use: {e}")
         sys.exit(1)
     load_plugins()                      # before the cleanup: plugins may add CLEANUP_HOOKS
     removed, freed = (0, 0) if resume_session else cleanup_session_files(keep_current_log=True)
@@ -1729,21 +1730,15 @@ def main() -> None:
     manager = JobManager(engines)
     Handler.manager = manager
     Handler.token = load_access_token()
-    print("=" * 60)
-    print(" ARIA 영상 자막 서버  (끄려면 Ctrl+C)")
     if engines.cloud:
-        print(f" Groq API 키 {len(engines.groq.keys)}개")
+        print("자막 서버 켜짐 (끄려면 Ctrl+C)")
     else:
-        print(" !! Groq API 키가 없습니다: ~/.config/realtime-subtitles/groq_key.txt")
-    print(f" 스크립트 설치: Firefox에서 http://127.0.0.1:{PORT}/aria.user.js")
+        print("Groq 키가 없어 자막을 만들 수 없습니다 (~/.config/realtime-subtitles/groq_key.txt)")
     if LAN_MODE:
-        print("-" * 60)
-        print(" [Wi-Fi 모드] 같은 Wi-Fi의 다른 기기 브라우저에서 아래 주소를 여세요:")
+        print("Wi-Fi 모드: 다른 기기에서 이 주소를 여세요 (남에게 공유 금지)")
         for a in lan_addresses() or ["<이 기기의 IP 주소>"]:
-            print(f"   http://{a}:{PORT}/aria.user.js?k={Handler.token}")
-        print(" (토큰이 들어 있는 주소이니 다른 사람과 공유하지 마세요)")
+            print(f"  http://{a}:{PORT}/aria.user.js?k={Handler.token}")
     info(f"YouTubeSubs: audio decode mode = {DECODE_MODE}")
-    print("=" * 60)
     info(f"YouTubeSubs: listening on http://{HOST}:{PORT}")
     _stop_with_terminal(server)
     try:
@@ -1753,6 +1748,10 @@ def main() -> None:
     finally:
         server.server_close()
         manager._close_streams()
+        try:
+            print("자막 서버 꺼짐")
+        except OSError:
+            pass                        # the terminal is already gone
 
 
 if __name__ == "__main__":
