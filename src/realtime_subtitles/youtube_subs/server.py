@@ -2,9 +2,9 @@
 ARIA YouTube subtitle server.
 
 Runs on http://127.0.0.1:8765. The browser userscript sends the video id and
-the current playback time; the server downloads the video's audio once with
-yt-dlp, then recognises (kotoba-whisper) and translates (NLLB) it in 30 s
-windows, starting at the viewer's position and working ahead of playback.
+the current playback time; the server gets the video's audio with yt-dlp/ffmpeg,
+then recognises (Groq Whisper) and translates (Groq LLM) it in 30 s windows,
+starting at the viewer's position and working ahead of playback.
 Finished subtitles are cached in <project>/cache/youtube/<id>.json.
 
 Run with:  python -m realtime_subtitles.youtube_subs.server
@@ -33,14 +33,13 @@ from urllib.parse import parse_qs, urljoin, urlparse
 
 import numpy as np
 
-from ..logger import info, warning, error, debug
+from ..logger import info, warning, error
 from . import groq_client
 
-# Wi-Fi mode (ARIA_LAN=1 or --lan): listen on the local network so a phone on the same
+# Wi-Fi mode (ARIA_LAN=1): listen on the local network so other devices on the same
 # Wi-Fi can connect. Requests from other devices must carry the access token (?k=...).
-# On by default: phones/tablets reach the server over Wi-Fi (with the token) and over USB
-# (adb reverse, loopback). ARIA_LAN=0 limits it to this PC and USB.
-LAN_MODE = os.environ.get("ARIA_LAN", "1") != "0"
+# Off by default: only this device's own browser (127.0.0.1) can reach the server.
+LAN_MODE = os.environ.get("ARIA_LAN", "0") == "1"
 HOST = "0.0.0.0" if LAN_MODE else "127.0.0.1"
 PORT = int(os.environ.get("ARIA_PORT", "8765"))
 # Audio decoding for downloaded videos:
@@ -52,8 +51,8 @@ FILE_IDLE_DELETE_SEC = 30 * 60   # window mode: delete a kept audio file unused 
 TOKEN_FILE = Path.home() / ".config" / "realtime-subtitles" / "mobile_token.txt"
 CUE_WINDOW_BEHIND = 30.0    # with ?win=1 only cues near the viewer are sent
 CUE_WINDOW_AHEAD = 300.0
-# Subtitles only for phones/tablets: PC browsers get "disabled" and cost no recognition or
-# translation quota. ARIA_ALLOW_DESKTOP=1 serves PC browsers again.
+# Subtitles only for phones/tablets: desktop browsers get "disabled" and cost no recognition
+# or translation quota. ARIA_ALLOW_DESKTOP=1 serves them too.
 ALLOW_DESKTOP = os.environ.get("ARIA_ALLOW_DESKTOP") == "1"
 MOBILE_UA_RE = re.compile(r"Android|iPhone|iPad|iPod|Mobile", re.I)
 SAMPLE_RATE = 16000
@@ -65,20 +64,14 @@ WINDOW_SEC = 30.0          # audio recognised per step
 LOOKBEHIND_SEC = 2.0       # start a little before the viewer's position
 MAX_SENTENCE_CHARS = 40    # merge Whisper pieces into sentences up to this length
 MERGE_GAP_SEC = 0.6        # pieces closer than this may belong to one sentence
-# Translation quality vs. how far processing is ahead of the viewer:
-FAST_AHEAD_SEC = 45.0      # less ready than this -> fast 600M translation
-UPGRADE_AHEAD_SEC = 90.0   # more ready than this -> spend time re-translating with 1.3B
-UPGRADE_BATCH = 4
+RETRY_AHEAD_SEC = 45.0     # retry lines left in Japanese once this much is ready ahead
 JA_RETRY_BATCH = 20        # lines left in Japanese (Groq failed) translated again per try
 JA_RETRY_SEC = 60.0        # wait between tries while Groq keeps failing
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-MODELS_DIR = PROJECT_ROOT / "models"
 CACHE_DIR = Path(os.environ["ARIA_CACHE_DIR"]) if os.environ.get("ARIA_CACHE_DIR") \
     else PROJECT_ROOT / "cache" / "youtube"
 TMP_DIR = CACHE_DIR / "tmp"
-ASR_MODEL_DIR = MODELS_DIR / "kotoba-whisper-v2.0-faster"       # optional local fallback
-NLLB_MODEL_DIR = MODELS_DIR / "nllb-200-distilled-600M-ct2-int8"  # optional local fallback
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 KEY_RE = re.compile(r"^(?:[A-Za-z0-9_-]{11}|u_[0-9a-f]{20})$")
@@ -123,7 +116,7 @@ def public_media_url(media: str) -> str:
 
     The phone script sends the stream its page is playing. Only http(s) URLs whose host
     resolves exclusively to public internet addresses are fetched, so the server cannot
-    be pointed at this PC or other devices on the local network.
+    be pointed at this device or others on the local network.
     """
     if not media or len(media) > 4096:
         return ""
@@ -268,7 +261,6 @@ def words_to_lines(words: list, offset: float) -> list:
 
 
 # Split points inside one subtitle line: after sentence-ending punctuation.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[。．！？!?])")
 
 
 # --------------------------------------------------------------------------- speech detection
@@ -306,156 +298,58 @@ def _energy_regions(audio: np.ndarray, min_silence_ms: int, pad_ms: int) -> list
 
 def speech_regions(audio: np.ndarray, min_silence_ms: int = 500, pad_ms: int = 80) -> list:
     """[{"start": sample, "end": sample}, ...] of speech in 16 kHz float audio."""
-    try:
-        from faster_whisper.vad import VadOptions, get_speech_timestamps
-    except ImportError:
-        return _energy_regions(audio, min_silence_ms, pad_ms)
-    return get_speech_timestamps(
-        audio, VadOptions(min_silence_duration_ms=min_silence_ms, speech_pad_ms=pad_ms))
+    return _energy_regions(audio, min_silence_ms, pad_ms)
 
 
 # --------------------------------------------------------------------------- models
 
 class Engines:
-    """Lazily loaded recogniser + translator, shared by all jobs (one worker uses them)."""
+    """Groq recognition + translation, shared by all jobs (one worker uses them)."""
 
     def __init__(self) -> None:
-        self._asr = None
-        self._fast = None   # NLLB 600M, beam 1: ~0.25 s per sentence
-        self._hq = None     # NLLB 1.3B, beam 4: ~0.9 s per sentence (None if missing)
-        self.target_language = "kor_Hang"
-        # Groq cloud recognition/translation when API keys exist (ARIA_CLOUD=0 turns it off);
-        # the local models above stay loaded as the fallback.
         from .groq_client import GroqPool
         self.groq = GroqPool()
-        self.cloud = self.groq.available and os.environ.get("ARIA_CLOUD", "1") != "0"
-        self.last_asr = self.last_mt = "local"
-
-    @property
-    def has_hq(self) -> bool:
-        return self._hq is not None
+        self.cloud = self.groq.available
+        self.target_language = "kor_Hang"
+        self.last_asr = self.last_mt = "-"
 
     def load(self) -> None:
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError:        # e.g. the Android (Termux) install: Groq only
-            WhisperModel = None
-        # Korean unless ARIA_TARGET_LANG says otherwise. (The old PC app's settings file
-        # defaults to Chinese, which a fresh install such as the Android one would inherit.)
+        # Korean unless ARIA_TARGET_LANG says otherwise.
         self.target_language = os.environ.get("ARIA_TARGET_LANG", "kor_Hang")
-
-        # The PC models are an optional fallback for when Groq can't answer. Without them
-        # the server runs on Groq alone (much less memory and disk).
-        if WhisperModel is not None and (ASR_MODEL_DIR / "model.bin").exists():
-            self._load_local_asr(WhisperModel)
-        else:
-            info("YouTubeSubs: no local recognition model; Groq only")
-        if (NLLB_MODEL_DIR / "model.bin").exists():
-            try:
-                self._load_local_mt()
-            except ImportError as e:       # local translator code is not part of this package
-                warning(f"YouTubeSubs: local translation model found but not usable ({e})")
-        else:
-            info("YouTubeSubs: no local translation model; Groq only "
-                 "(Japanese text is shown when Groq can't translate)")
-        if self._asr is None and not self.cloud:
-            raise RuntimeError("PC 예비 모델도 Groq API 키도 없어 자막을 만들 수 없습니다")
-
-    def _load_local_asr(self, WhisperModel) -> None:
-        t0 = time.perf_counter()
-        # Measured on this PC (i5-1335U, 12 threads): 10 threads was fastest for a 30 s
-        # window (avg 15.6-16.3 s vs 17.3-17.9 s at 8). Override with ARIA_ASR_THREADS.
-        try:
-            asr_threads = int(os.environ.get("ARIA_ASR_THREADS", "10"))
-        except ValueError:
-            asr_threads = 10
-        asr_threads = max(1, min(asr_threads, os.cpu_count() or 4))
-        self._asr = WhisperModel(str(ASR_MODEL_DIR), device="cpu", compute_type="int8",
-                                 cpu_threads=asr_threads)
-        info(f"YouTubeSubs: kotoba-whisper using {asr_threads} CPU threads")
-        info(f"YouTubeSubs: kotoba-whisper loaded in {time.perf_counter() - t0:.1f}s")
-
-    def _load_local_mt(self) -> None:
-        from ..translation.translator import create_translator, JA_KO_GLOSSARY_1_3B, JA_KO_GLOSSARY_600M
-        korean = self.target_language == "kor_Hang"
-        threads = min(8, os.cpu_count() or 4)
-        self._fast = create_translator(
-            engine="nllb", target_language=self.target_language, model_size="600m",
-            beam_size=1, intra_threads=threads,
-            glossary=JA_KO_GLOSSARY_600M if korean else None)
-        try:
-            self._hq = create_translator(
-                engine="nllb", target_language=self.target_language, model_size="1.3b",
-                beam_size=4, intra_threads=threads,
-                glossary=JA_KO_GLOSSARY_1_3B if korean else None)
-        except Exception as e:
-            warning(f"YouTubeSubs: NLLB 1.3B unavailable ({e}); fast translation only")
-            self._hq = None
-        info(f"YouTubeSubs: translators ready (fast 600M{', hq 1.3B' if self._hq else ''}) "
-             f"-> {self.target_language}")
+        if not self.cloud:
+            raise RuntimeError("Groq API 키가 없습니다 (~/.config/realtime-subtitles/groq_key.txt)")
 
     def transcribe(self, audio: np.ndarray):
-        if self.cloud:
-            from .groq_client import GroqUnavailable
-            # No speech (music, silence): send nothing. Saves quota and avoids Whisper
-            # inventing text over silence.
-            if not speech_regions(audio, min_silence_ms=500):
-                self.last_asr = "groq"
-                return []
-            try:
-                segments = self.groq.transcribe(audio, words=True)
-                self.last_asr = "groq"
-                return segments
-            except GroqUnavailable as e:
-                if self._asr is None:
-                    raise CloudUnavailable(str(e)) from e
-                warning(f"YouTubeSubs: Groq recognition unavailable ({e}); using local model")
-        if self._asr is None:
-            raise CloudUnavailable("Groq를 쓸 수 없고 PC 예비 모델도 없습니다")
-        segments, _ = self._asr.transcribe(
-            audio, language="ja", beam_size=1, vad_filter=True,
-            condition_on_previous_text=False)
-        self.last_asr = "local"
-        return list(segments)
+        from .groq_client import GroqUnavailable
+        # No speech (music, silence): send nothing. Saves quota and avoids Whisper
+        # inventing text over silence.
+        if not speech_regions(audio, min_silence_ms=500):
+            self.last_asr = "groq"
+            return []
+        try:
+            segments = self.groq.transcribe(audio, words=True)
+        except GroqUnavailable as e:
+            raise CloudUnavailable(str(e)) from e
+        self.last_asr = "groq"
+        return segments
 
     def translate_lines(self, lines: list, context: list) -> tuple:
-        """Translate a window's subtitle lines. Returns (korean lines, quality tag per line).
+        """Translate a window's subtitle lines. Returns (korean lines, tag per line).
 
-        Groq translates them together with earlier lines as context ("llm"); any line it
-        can't deliver (no key, limit, refusal) is translated locally with NLLB ("fast").
+        Groq translates them together with earlier lines as context ("llm"); a line it
+        can't deliver now (limit, refusal) keeps its Japanese text ("ja") and is retried later.
         """
         out = [None] * len(lines)
-        if self.cloud and lines and self.target_language == "kor_Hang":
+        if lines and self.target_language == "kor_Hang":
             from .groq_client import GroqUnavailable
             try:
                 out = self.groq.translate(lines, context)
             except GroqUnavailable as e:
-                warning(f"YouTubeSubs: Groq translation unavailable ({e}); using NLLB")
-        tags = ["llm" if t else "fast" for t in out]
-        for i, ja in enumerate(lines):
-            if not out[i]:
-                if self._fast is None:
-                    # No PC translation model: show the Japanese line rather than nothing.
-                    out[i], tags[i] = ja, "ja"
-                    continue
-                try:
-                    out[i] = self.translate(ja, hq=False)
-                except Exception as e:
-                    warning(f"YouTubeSubs: translate failed: {e}")
-                    out[i] = ""
-        llm = tags.count("llm")
-        model = "groq:" + (self.groq.last_model.split("/")[-1] or "?")
-        self.last_mt = model if llm == len(lines) else ("nllb" if not llm else model + "+nllb")
+                warning(f"YouTubeSubs: Groq translation unavailable ({e}); keeping Japanese for now")
+        tags = ["llm" if t else "ja" for t in out]
+        out = [t or ja for t, ja in zip(out, lines)]
+        self.last_mt = "groq:" + (self.groq.last_model.split("/")[-1] or "?")
         return out, tags
-
-    def translate(self, text: str, hq: bool) -> str:
-        tr = self._hq if (hq and self._hq is not None) else self._fast
-        # NLLB tends to drop everything after the first sentence ("何?って考えると…" lost
-        # its second half), so translate each sentence separately and join them.
-        parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(text) if p.strip()]
-        if len(parts) <= 1:
-            return tr.translate(text, source_language="ja")
-        return " ".join(t for t in (tr.translate(p, source_language="ja") for p in parts) if t)
 
 
 # --------------------------------------------------------------------------- jobs
@@ -573,7 +467,7 @@ class StreamReadError(RuntimeError):
     """A stream interruption that can be retried from the current subtitle position."""
 
 class CloudUnavailable(RuntimeError):
-    """Groq can't answer now (limits, internet) and there is no PC model: retry later."""
+    """Groq can't answer now (limits, internet): retry later."""
 
 
 class StreamAccessError(RuntimeError):
@@ -764,7 +658,7 @@ class JobManager:
             data["progress"]["audio_received"] = round(
                 max(0.0, min(working[1], window_audio.received_through()) - working[0]), 1)
         if not self.ready.is_set() and job.status not in ("done", "error"):
-            data["message"] = self.load_error or "모델 불러오는 중..."
+            data["message"] = self.load_error or "준비 중..."
             if self.load_error:
                 data["status"] = "error"
         return data
@@ -784,7 +678,7 @@ class JobManager:
             job = Job(video_id, status=d.get("status", "done"), duration=d.get("duration", 0.0),
                       cues=d.get("cues", []), covered=d.get("covered", []))
             # "ja" = translation failed and the Japanese line was kept: translate it again.
-            if job.status != "done" or any(c.get("q") in ("fast", "ja") for c in job.cues):
+            if job.status != "done" or any(c.get("q") == "ja" for c in job.cues):
                 job.status = "queued"  # resume: audio is downloaded again, covered parts skipped
             info(f"YouTubeSubs: loaded cache for {video_id} ({len(job.cues)} cues, {job.status})")
             return job
@@ -829,7 +723,7 @@ class JobManager:
         try:
             self.engines.load()
         except Exception as e:
-            self.load_error = f"모델을 불러오지 못했습니다: {e}"
+            self.load_error = f"서버를 준비하지 못했습니다: {e}"
             error(f"YouTubeSubs: {self.load_error}")
             return
         self.ready.set()
@@ -1283,17 +1177,11 @@ class JobManager:
                 "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"]
 
     def _step(self, job: Job) -> None:
-        """Do one unit of work: recognise a window, or upgrade some fast translations."""
-        hq = self.engines.has_hq
-        ahead = job.ahead()
-        if hq and ahead >= UPGRADE_AHEAD_SEC and self._upgrade(job, near_viewer=True):
-            return
+        """Do one unit of work: recognise a window, or retry lines left in Japanese."""
         start = job.next_start()
-        if (start is None or ahead >= FAST_AHEAD_SEC) and self._retry_untranslated(job):
+        if (start is None or job.ahead() >= RETRY_AHEAD_SEC) and self._retry_untranslated(job):
             return
         if start is None:
-            if hq and self._upgrade(job, near_viewer=False):
-                return
             with job.lock:
                 complete = bool(len(job.covered) == 1 and job.covered[0][0] <= 0.05
                                 and job.covered[0][1] >= job.duration - 0.05)
@@ -1314,7 +1202,7 @@ class JobManager:
             self._save(job)
             info(f"YouTubeSubs: {job.video_id} {job.status} ({len(job.cues)} cues)")
             return
-        self._process_window(job, start, use_hq=hq and ahead >= FAST_AHEAD_SEC)
+        self._process_window(job, start)
 
     def _retry_untranslated(self, job: Job) -> bool:
         """Translate again lines kept in Japanese after Groq failed. Returns True if any got Korean.
@@ -1345,34 +1233,7 @@ class JobManager:
         info(f"YouTubeSubs: {job.video_id}: translated {len(fixed)} lines left in Japanese")
         return True
 
-    def _upgrade(self, job: Job, near_viewer: bool) -> bool:
-        """Re-translate a few fast (600M) cues with the 1.3B model. Returns False if none left."""
-        with job.lock:
-            todo = [c for c in job.cues if c.get("q") == "fast"
-                    and (not near_viewer or c["s"] >= job.want_pos - 1.0)]
-            todo = sorted(todo, key=lambda c: (c["s"] < job.want_pos - 1.0, c["s"]))[:UPGRADE_BATCH]
-        if not todo:
-            return False
-        t0 = time.perf_counter()
-        done = {}
-        for c in todo:
-            try:
-                done[(c["s"], c["ja"])] = self.engines.translate(c["ja"], hq=True)
-            except Exception as e:
-                warning(f"YouTubeSubs: upgrade failed: {e}")
-                done[(c["s"], c["ja"])] = None
-        with job.lock:
-            for c in job.cues:
-                key = (c["s"], c["ja"])
-                if key in done:
-                    if done[key]:
-                        c["ko"] = done[key]
-                    c["q"] = "hq"
-        self._save(job)
-        debug(f"YouTubeSubs: upgraded {len(todo)} cues in {time.perf_counter() - t0:.1f}s")
-        return True
-
-    def _process_window(self, job: Job, start: float, use_hq: bool) -> None:
+    def _process_window(self, job: Job, start: float) -> None:
         anchor = job.playback_anchor
         first_window = anchor is None or start <= anchor + 0.05
         window = 12.0 if job.stream_input and first_window else WINDOW_SEC
@@ -1448,17 +1309,7 @@ class JobManager:
                 moans += 1
                 continue
             kept.append((s_start, s_end, ja))
-        if use_hq and not self.engines.cloud:
-            kos, tags = [], []
-            for _, _, ja in kept:
-                try:
-                    kos.append(self.engines.translate(ja, hq=True))
-                except Exception as e:
-                    warning(f"YouTubeSubs: translate failed: {e}")
-                    kos.append("")
-                tags.append("hq")
-        else:
-            kos, tags = self.engines.translate_lines([ja for _, _, ja in kept], context)
+        kos, tags = self.engines.translate_lines([ja for _, _, ja in kept], context)
         new_cues = [{"s": round(s_start, 2), "e": round(s_end, 2), "ja": ja, "ko": ko, "q": q}
                     for (s_start, s_end, ja), ko, q in zip(kept, kos, tags)]
         tr_t = time.perf_counter() - t1
@@ -1537,9 +1388,9 @@ def load_access_token() -> str:
 
 
 def lan_addresses() -> list:
-    """Private IPv4 addresses phones can reach this PC at, the default-route one first.
+    """Private IPv4 addresses other devices can reach this one at, the default-route one first.
 
-    Link-local (169.254.x), loopback and Windows' loopback pseudo-interface are skipped.
+    Link-local (169.254.x) and loopback addresses are skipped.
     """
     import socket
 
@@ -1603,7 +1454,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _authorized(self, query: dict) -> bool:
-        """Loopback (this PC, or an Android phone through adb reverse) needs no token."""
+        """Loopback (this device's own browser) needs no token."""
         import hmac
         if self.client_address[0] in ("127.0.0.1", "::1"):
             return True
@@ -1686,8 +1537,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/subs" and not ALLOW_DESKTOP and \
                 not MOBILE_UA_RE.search(self.headers.get("User-Agent", "")) and \
                 parse_qs(url.query).get("touch") != ["1"]:
-            # A PC browser: no job is created, so nothing is downloaded or sent to Groq.
-            self._json(200, {"status": "disabled", "message": "PC 브라우저 자막은 꺼져 있습니다",
+            # A desktop browser: no job is created, so nothing is downloaded or sent to Groq.
+            self._json(200, {"status": "disabled", "message": "이 브라우저에서는 자막이 꺼져 있습니다",
                              "cues": [], "covered": [], "duration": 0, "progress": {}})
             return
         if url.path == "/subs":
@@ -1747,44 +1598,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
 
-def _adb_reverse_loop() -> None:
-    """Let USB-connected Android devices reach this server at their own 127.0.0.1:PORT.
-
-    `adb reverse` forwards the device's localhost port to this PC over the USB debugging
-    link, so no firewall change or network exposure is needed. Re-checked every 10 s so a
-    tablet plugged in later is picked up.
-    """
-    adb = shutil.which("adb")
-    if not adb:
-        return
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    announced: set = set()
-    while True:
-        try:
-            out = subprocess.run([adb, "devices"], capture_output=True, text=True,
-                                 timeout=10, creationflags=flags).stdout
-            serials = [l.split()[0] for l in out.splitlines()[1:] if l.strip().endswith("device")]
-            for s in serials:
-                rev = subprocess.run([adb, "-s", s, "reverse", "--list"], capture_output=True,
-                                     text=True, timeout=10, creationflags=flags).stdout
-                if f"tcp:{PORT}" not in rev:
-                    subprocess.run([adb, "-s", s, "reverse", f"tcp:{PORT}", f"tcp:{PORT}"],
-                                   capture_output=True, timeout=10, creationflags=flags)
-                if s not in announced:
-                    announced.add(s)
-                    print(f" 안드로이드 기기 연결됨 ({s}): 기기에서도 자막 서버를 쓸 수 있습니다.")
-                    info(f"YouTubeSubs: adb reverse tcp:{PORT} set for {s}")
-            announced &= set(serials)
-        except Exception as e:
-            debug(f"YouTubeSubs: adb reverse check failed: {e}")
-        time.sleep(10)
-
-
 # --------------------------------------------------------------------------- cleanup
-# Nothing but the program, models and settings is meant to outlive a session:
-# logs, subtitle records and temporary audio are deleted when the server stops
-# (window closed, Ctrl+C, Windows shutdown/sign-out) and again at the next start
-# in case the PC was switched off hard. Set ARIA_KEEP_FILES=1 to keep them.
+# Nothing but the program and settings is meant to outlive a session: logs and temporary
+# audio are deleted when the server stops (Ctrl+C, Termux closed) and again at the next
+# start in case it was killed. Set ARIA_KEEP_FILES=1 to keep them.
 
 LOG_DIR = PROJECT_ROOT / "logs"
 
@@ -1861,19 +1678,6 @@ def _cleanup_at_exit(*_args) -> None:
 def _install_exit_cleanup() -> None:
     import atexit
     atexit.register(_cleanup_at_exit)
-    if sys.platform != "win32":
-        return
-    import ctypes
-    from ctypes import wintypes
-    # CTRL_C, CTRL_BREAK, CTRL_CLOSE (window closed), CTRL_LOGOFF, CTRL_SHUTDOWN
-    handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
-
-    def handler(_event):
-        _cleanup_at_exit()
-        return False  # let Windows continue closing the process
-
-    _install_exit_cleanup.handler = handler_type(handler)  # keep a reference alive
-    ctypes.windll.kernel32.SetConsoleCtrlHandler(_install_exit_cleanup.handler, True)
 
 
 def main() -> None:
@@ -1895,31 +1699,18 @@ def main() -> None:
     Handler.manager = manager
     Handler.token = load_access_token()
     print("=" * 60)
-    print(" ARIA 영상 자막 서버 (유튜브 + yt-dlp 지원 사이트)")
-    print(f" http://127.0.0.1:{PORT}  (이 창을 닫으면 서버가 꺼집니다)")
-    print(" 일본어 영상을 재생하면 자동으로 자막을 만듭니다.")
+    print(" ARIA 영상 자막 서버  (끄려면 Ctrl+C)")
     if engines.cloud:
-        print(f" 음성 인식·번역: Groq 클라우드 (API 키 {len(engines.groq.keys)}개, 한도 시 다음 키)."
-              " 모두 안 되면 PC 모델로 자동 전환")
+        print(f" Groq API 키 {len(engines.groq.keys)}개")
     else:
-        print(" 음성 인식·번역: PC 모델 (Groq 키 파일 없음 또는 ARIA_CLOUD=0)")
-    if os.environ.get("ARIA_KEEP_FILES") != "1":
-        if CLEAR_SUBS:
-            print(" 창을 닫거나 PC를 끄면 로그·자막 기록·임시 음성 파일은 자동으로 지워집니다.")
-        else:
-            print(f" 만든 자막은 남겨 두어 다시 볼 때 바로 나옵니다 ({SUBS_KEEP_DAYS}일 안 본 자막은 삭제)."
-                  " 로그·임시 음성 파일은 창을 닫으면 지워집니다.")
-    print(f" PC / USB 연결 안드로이드 스크립트 설치: http://127.0.0.1:{PORT}/aria.user.js")
+        print(" !! Groq API 키가 없습니다: ~/.config/realtime-subtitles/groq_key.txt")
+    print(f" 스크립트 설치: Firefox에서 http://127.0.0.1:{PORT}/aria.user.js")
     if LAN_MODE:
-        addrs = lan_addresses()
         print("-" * 60)
-        print(" [Wi-Fi 모드] 같은 Wi-Fi의 휴대폰 브라우저에서 아래 주소를 여세요:")
-        for a in addrs or ["<PC의 IP 주소>"]:
+        print(" [Wi-Fi 모드] 같은 Wi-Fi의 다른 기기 브라우저에서 아래 주소를 여세요:")
+        for a in lan_addresses() or ["<이 기기의 IP 주소>"]:
             print(f"   http://{a}:{PORT}/aria.user.js?k={Handler.token}")
         print(" (토큰이 들어 있는 주소이니 다른 사람과 공유하지 마세요)")
-        print(f" 토큰 초기화: {TOKEN_FILE} 파일을 지우고 서버를 다시 켜세요")
-    if os.environ.get("ARIA_NO_ADB") != "1":
-        threading.Thread(target=_adb_reverse_loop, daemon=True, name="YouTubeSubs_ADB").start()
     info(f"YouTubeSubs: audio decode mode = {DECODE_MODE}")
     print("=" * 60)
     info(f"YouTubeSubs: listening on http://{HOST}:{PORT}")

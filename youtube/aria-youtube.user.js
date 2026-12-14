@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         ARIA 영상 자막 (PC 서버 연동)
+// @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.5.4
-// @description  재생 중인 영상의 음성을 PC 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다. PC·모바일 공용.
+// @version      3.5.5
+// @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
 // @run-at       document-start
@@ -18,7 +18,7 @@
 //
 // 다른 영상 사이트에서도 쓰려면 위에 "// @match https://사이트주소/*" 줄을 추가하세요.
 // 모든 사이트에서 켜려면 "// @match *://*/*" 한 줄이면 됩니다.
-// 스크립트가 플레이어가 실제로 재생 중인 스트림 주소(m3u8/mp4)를 찾아 PC 서버에 보내므로
+// 스크립트가 플레이어가 실제로 재생 중인 스트림 주소(m3u8/mp4)를 찾아 자막 서버에 보내므로
 // yt-dlp가 모르는 사이트도 동작합니다. DRM 보호 영상(넷플릭스 등)은 불가능합니다.
 // 플레이어가 다른 주소의 iframe 안에 있는 사이트는 그 iframe 주소도 @match에 추가하세요.
 
@@ -48,9 +48,9 @@
 
   if (typeof GM_registerMenuCommand === "function") {
     GM_registerMenuCommand("자막 서버 주소 설정", () => {
-      const v = prompt("PC 자막 서버 주소 (예: http://192.168.0.10:8765)", SERVER);
+      const v = prompt("자막 서버 주소 (예: http://192.168.0.10:8765)", SERVER);
       if (v) { SERVER = v.trim().replace(/\/+$/, ""); store.set("server", SERVER); }
-      const t = prompt("접속 토큰 (USB/PC면 비워두세요)", TOKEN);
+      const t = prompt("접속 토큰 (이 기기의 서버면 비워두세요)", TOKEN);
       if (t !== null) { TOKEN = t.trim(); store.set("token", TOKEN); }
     });
     GM_registerMenuCommand("자막 크게", () => { scale = Math.min(2.5, scale + 0.15); store.set("scale", scale); });
@@ -62,9 +62,9 @@
     : (typeof GM_xmlhttpRequest === "function" ? GM_xmlhttpRequest : null);
 
   // Servers to try: the one the script was installed from (Wi-Fi address when installed over
-  // Wi-Fi) and this device's 127.0.0.1 (the PC over a USB cable). The one that answers is used.
-  const USB_SERVER = "http://127.0.0.1:8765";
-  function serverList() { return [...new Set([SERVER, USB_SERVER])]; }
+  // Wi-Fi) and this device's own 127.0.0.1. The one that answers is used.
+  const LOCAL_SERVER = "http://127.0.0.1:8765";
+  function serverList() { return [...new Set([SERVER, LOCAL_SERVER])]; }
   let serverIdx = 0;
 
   async function api(query) {
@@ -90,7 +90,7 @@
         return;
       }
       gmRequest({
-        method: "GET", url, timeout: 4000,   // short: an unreachable Wi-Fi server falls back to USB quickly
+        method: "GET", url, timeout: 4000,   // short: an unreachable Wi-Fi server falls back to 127.0.0.1 quickly
         onload: (r) => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); } },
         onerror: () => reject(new Error("network")),
         ontimeout: () => reject(new Error("timeout")),
@@ -128,7 +128,7 @@
   }
 
   // ------------------------------------------------------------------ stream detection
-  // Sites yt-dlp doesn't know still work if the PC gets the stream the player is playing.
+  // Sites yt-dlp doesn't know still work if the server gets the stream the player is playing.
   // The script starts at document-start so it sees the player's first requests.
   const HLS_RE = /\.m3u8(?:[?#]|$)/i;
   const FILE_RE = /\.(?:mp4|m4v|webm|mov|mkv|m4a|mp3|aac|ogg|opus)(?:[?#]|$)/i;
@@ -418,7 +418,7 @@
 
   function render() {
     const video = findVideo();
-    // "disabled": the server does not serve this browser (e.g. PC): show nothing at all.
+    // "disabled": the server does not serve this browser (desktop): show nothing at all.
     if (!video || status.status === "disabled") { root.style.display = "none"; return; }
     if (!pageKeyUrl()) { root.style.display = "none"; return; }   // not a video page
     const parent = mountPoint(video);
@@ -476,7 +476,7 @@
     if (status.status === "error") {
       badgeText("⚠ " + (status.message || "오류") + " (탭하여 재시도)");
     } else if (status.status === "offline") {
-      badgeText("PC 자막 서버에 연결할 수 없음");
+      badgeText("자막 서버에 연결할 수 없음 (Termux에서 aria 실행)");
     } else if (!ready && status.status !== "done") {
       const p = status.progress || {};
       let msg = status.message || "자막 준비 중…";

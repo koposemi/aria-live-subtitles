@@ -30,7 +30,7 @@ cd ~/aria-live && bash setup.sh
 키는 `groq_key.txt`(한 줄에 키 하나)를 다운로드 폴더에 두고 `setup.sh`를 돌리면 복사됩니다.
 직접 넣으려면 `~/.config/realtime-subtitles/groq_key.txt`.
 
-Termux를 다시 열면 서버가 켜집니다. Firefox에서 `http://127.0.0.1:8765/aria.user.js`를 열어 스크립트를 설치하세요.
+Termux에서 `aria`라고 치면 서버가 켜집니다 (끄려면 Ctrl+C). Firefox에서 `http://127.0.0.1:8765/aria.user.js`를 열어 스크립트를 설치하세요.
 기본은 유튜브에서 동작하고, 다른 사이트는 스크립트의 `// @match` 줄을 추가하거나 서버 실행 시
 `ARIA_EXTRA_MATCH="https://site.example/*"`를 주면 됩니다.
 
@@ -39,7 +39,7 @@ Termux를 다시 열면 서버가 켜집니다. Firefox에서 `http://127.0.0.1:
 | 이름 | 기본 | 뜻 |
 |---|---|---|
 | `ARIA_PORT` | 8765 | 서버 포트 |
-| `ARIA_LAN` | 0 (start.sh) | 1이면 같은 Wi-Fi의 다른 기기도 접속 (토큰 필요) |
+| `ARIA_LAN` | 0 | 1이면 같은 Wi-Fi의 다른 기기도 접속 (토큰 필요) |
 | `ARIA_TARGET_LANG` | kor_Hang | 번역 대상 언어 |
 | `ARIA_GLOSSARY_FILE` | `~/.config/realtime-subtitles/glossary.json` | 용어집 `[[["日本語", ...], "한국어"], ...]` |
 | `ARIA_GLOSSARY` | match | 용어집 사용: `match`(나온 단어만) / 숫자 N(앞 N개) / `off` |
@@ -54,6 +54,7 @@ Termux를 다시 열면 서버가 켜집니다. Firefox에서 `http://127.0.0.1:
 
 - `hooks.SUBS_HOOKS`: `/subs` 요청을 대신 처리
 - `hooks.ROUTES`: GET 경로 추가
+- `hooks.CLEANUP_HOOKS`: 서버를 켜고 끌 때 모듈이 만든 오래된 파일 정리
 - `groq_client.PROMPT_EXTRAS`: 번역 지시문에 문장 추가
 - `groq_client.GLOSSARY_ENTRIES`: 용어집 직접 지정
 
@@ -65,7 +66,7 @@ cd ~/aria-live && git pull
 
 ## 이전 버전으로 되돌리기
 
-버전마다 태그가 있습니다 (`v3.3.0` → `v3.3.1` → `v3.4.0` → `v3.5.0` → `v3.5.1` → `v3.5.2` → `v3.5.3` → `v3.5.4`).
+버전마다 태그가 있습니다 (`v3.3.0` → `v3.3.1` → `v3.4.0` → `v3.5.0` → `v3.5.1` → `v3.5.2` → `v3.5.3` → `v3.5.4` → `v3.5.5`).
 
 ```bash
 cd ~/aria-live

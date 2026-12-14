@@ -33,12 +33,11 @@ else
   echo "     $KEYFILE"
 fi
 
-echo "[4/4] 'aria' 명령 만들기 + Termux를 열면 자동 시작"
+echo "[4/4] 'aria' 명령 만들기"
 printf '#!/data/data/com.termux/files/usr/bin/bash\nexec bash "%s/start.sh" "$@"\n' "$APP" > "$PREFIX/bin/aria"
 chmod +x "$PREFIX/bin/aria"
-touch "$HOME/.bashrc"
-grep -qx 'aria' "$HOME/.bashrc" || echo aria >> "$HOME/.bashrc"
+[ -f "$HOME/.bashrc" ] && sed -i '/^aria$/d' "$HOME/.bashrc"   # 예전 버전의 자동 시작 줄 지우기
 
 echo
-echo "설치 끝. Termux를 완전히 닫았다 다시 열면 서버가 켜집니다 (지금 바로 켜려면:  aria)"
+echo "설치 끝. Termux에서 aria 라고 치면 서버가 켜집니다 (끄려면 Ctrl+C)."
 echo "그 다음 Firefox에서 http://127.0.0.1:8765/aria.user.js 를 열어 스크립트를 한 번 설치하세요."
