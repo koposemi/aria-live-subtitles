@@ -1680,6 +1680,37 @@ def _install_exit_cleanup() -> None:
     atexit.register(_cleanup_at_exit)
 
 
+def _stop_with_terminal(server) -> None:
+    """Shut the server down when the terminal it was started from goes away.
+
+    Closing a Termux session (or Termux itself) does not kill a process that never reads
+    its terminal: it is re-parented to init and keeps the port, so the next `aria` finds
+    the server "already running". Hang-up signals and a changed parent stop it instead.
+    ARIA_DETACHED=1 (a server started on purpose without a terminal) skips this.
+    """
+    if os.environ.get("ARIA_DETACHED") == "1" or not hasattr(os, "getppid"):
+        return
+    import signal
+
+    def stop(*_args):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+    parent = os.getppid()
+    if parent == 1:
+        return
+
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(2)
+        info("YouTubeSubs: terminal closed; stopping")
+        stop()
+
+    threading.Thread(target=watch, daemon=True, name="YouTubeSubs_parent").start()
+
+
 def main() -> None:
     resume_session = os.environ.pop("ARIA_RESUME_SESSION", "") == "1"
     # Take the port first: if another server is already running, leave its files alone
@@ -1714,6 +1745,7 @@ def main() -> None:
     info(f"YouTubeSubs: audio decode mode = {DECODE_MODE}")
     print("=" * 60)
     info(f"YouTubeSubs: listening on http://{HOST}:{PORT}")
+    _stop_with_terminal(server)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
