@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.5.6
+// @version      3.5.7
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -199,6 +199,7 @@
   root.append(line, badge, toggle);
 
   let status = { status: "idle", message: "" };
+  let shownSubs = false;   // subtitles appeared for this video: no more progress messages
   let badgeHideAt = 0;
 
   badge.addEventListener("click", (ev) => {
@@ -461,7 +462,9 @@
       line.style.display = "none";
     }
 
-    // Status badge: shown while subtitles are not ready at the current position.
+    // Status badge: shown while subtitles are not ready at the current position, only until
+    // subtitles have appeared for this video. After that only errors are shown.
+    if (c && (c.ko || c.ja)) shownSubs = true;
     const now = performance.now();
     if (badgeHideAt && now < badgeHideAt) return;
     const t = video.currentTime;
@@ -470,7 +473,7 @@
       badgeText((status.message || "오류") + " (탭하면 다시 시도)");
     } else if (status.status === "offline") {
       badgeText("자막 서버에 연결할 수 없음 (Termux에서 aria 실행)");
-    } else if (!ready && status.status !== "done") {
+    } else if (!ready && !shownSubs && status.status !== "done") {
       const p = status.progress || {};
       let msg = status.message || "자막 준비 중…";
       if (p.working && p.audio_received != null) msg += ` (${Math.round(p.audio_received)}s)`;
@@ -492,7 +495,7 @@
     if (!video || !key || adPlaying()) return;
     if (key !== currentKey) {
       const firstPage = currentKey === null;
-      currentKey = key; cues = []; cueWindow = null; status = { status: "idle" };
+      currentKey = key; cues = []; cueWindow = null; status = { status: "idle" }; shownSubs = false;
       videoSeenAt = performance.now();
       // A new video in a single-page site: forget the previous video's streams. The
       // first page keeps everything loaded since the page opened.

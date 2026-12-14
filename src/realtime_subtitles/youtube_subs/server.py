@@ -406,10 +406,11 @@ class Job:
         """Where to recognise next: one ten-minute block of spare ahead of the viewer.
 
         1. from the viewer to the end of the current ten-minute block,
-        2. then the whole next block (the spare).
+        2. then the whole next block (the spare),
+        3. then holes a forward seek left between finished parts of these blocks.
         When the viewer moves into the spare block, the block after it becomes the spare.
-        The part of the block the viewer skipped (before a seek point) is not processed
-        unless they go back to it, so no quota is spent on it.
+        The start of the block before the viewer's first position is not processed unless
+        they go back to it, so no quota is spent on it.
         """
         if self.duration <= 0:
             return None
@@ -422,6 +423,12 @@ class Job:
                     candidate = b
             if candidate < limit - 0.05:
                 return candidate
+        # Seeking forward past the finished part leaves a hole behind; seeking back a little
+        # then lands in it. Fill holes between finished parts once the spare is ready.
+        ranges = sorted(self.covered)
+        for (_a, b), (a2, _b2) in zip(ranges, ranges[1:]):
+            if b < next_end and a2 > block_start and a2 - b > 0.05:
+                return max(b, block_start)
         return None
 
     def progress(self) -> dict:
