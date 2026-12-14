@@ -1687,7 +1687,7 @@ def main() -> None:
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)   # requests wait until serve_forever
     except OSError as e:
-        print(f"포트 {PORT}를 열 수 없습니다. 서버가 이미 실행 중인지 확인하세요. ({e})")
+        print(f"자막 서버가 이미 켜져 있거나 포트 {PORT}를 다른 프로그램이 쓰고 있습니다. ({e})")
         sys.exit(1)
     load_plugins()                      # before the cleanup: plugins may add CLEANUP_HOOKS
     removed, freed = (0, 0) if resume_session else cleanup_session_files(keep_current_log=True)
