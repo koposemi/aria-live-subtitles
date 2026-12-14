@@ -42,12 +42,9 @@ from . import groq_client
 LAN_MODE = os.environ.get("ARIA_LAN", "0") == "1"
 HOST = "0.0.0.0" if LAN_MODE else "127.0.0.1"
 PORT = int(os.environ.get("ARIA_PORT", "8765"))
-# Audio decoding for downloaded videos:
-#   "window" (default) keep the downloaded file and decode only the window being recognised
-#            (sample-identical to a whole decode; first subtitle ~10-30 s sooner on long videos)
-#   "full"   decode the whole file into memory once, then slice windows from it
-DECODE_MODE = "full" if os.environ.get("ARIA_DECODE_MODE") == "full" else "window"
-FILE_IDLE_DELETE_SEC = 30 * 60   # window mode: delete a kept audio file unused this long
+# Downloaded audio is kept on disk and only the window being recognised is decoded
+# (decoded whole instead when seeking in the file is not sample-exact).
+FILE_IDLE_DELETE_SEC = 30 * 60   # delete a kept audio file unused this long
 TOKEN_FILE = Path.home() / ".config" / "realtime-subtitles" / "mobile_token.txt"
 CUE_WINDOW_BEHIND = 30.0    # with ?win=1 only cues near the viewer are sent
 CUE_WINDOW_AHEAD = 300.0
@@ -74,8 +71,7 @@ CACHE_DIR = Path(os.environ["ARIA_CACHE_DIR"]) if os.environ.get("ARIA_CACHE_DIR
 TMP_DIR = CACHE_DIR / "tmp"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
-KEY_RE = re.compile(r"^(?:[A-Za-z0-9_-]{11}|u_[0-9a-f]{20})$")
-USERSCRIPT_PATH = Path(os.environ["ARIA_USERSCRIPT"]) if os.environ.get("ARIA_USERSCRIPT")     else PROJECT_ROOT / "youtube" / "aria-youtube.user.js"
+USERSCRIPT_PATH = PROJECT_ROOT / "youtube" / "aria-youtube.user.js"
 # ARIA_EXTRA_MATCH="https://site.example/* https://other.example/*": extra sites the served
 # userscript runs on (added as @match lines), without editing the script file.
 EXTRA_MATCH = os.environ.get("ARIA_EXTRA_MATCH", "").split()
@@ -157,18 +153,10 @@ SENTENCE_END_RE = re.compile(r"(?:[。．！？!?]|です|ます|ました|で�
 MOAN_CHARS_RE = re.compile(
     r"^[あいうえおぁぃぅぇぉんっゃゅょはひふへほアイウエオァィゥェォンッャュョハヒフヘホ"
     r"ー〜～\s、。．,.!！?？…・♡♥]+$")
-# Short words written only with those sounds that do carry meaning.
 # Short words written only with those sounds that do carry meaning ("yes", "good", "no", "hey",
 # "a lie"). Back-channel sounds such as うん/ええ/へえ are treated like moans: no subtitle, no
 # translation request.
 MOAN_KEEP = {"はい", "いい", "いえ", "おい", "うそ"}
-# Korean side of the same thing (reference subtitles): "응", "음", "아아" ... carry no dialogue.
-KO_FILLER_RE = re.compile(r"^[아어오우으응음흐하앗읏흡흑헉흠아앙읍]{1,4}$")
-
-
-def is_filler_ko(text: str) -> bool:
-    core = re.sub(r"[\s\-/.,!?~…♡♥*()]", "", text)
-    return not core or bool(KO_FILLER_RE.match(core))
 
 
 # Sound effects written as words: kisses, licking, slurping, slapping ...
@@ -310,12 +298,9 @@ class Engines:
         from .groq_client import GroqPool
         self.groq = GroqPool()
         self.cloud = self.groq.available
-        self.target_language = "kor_Hang"
         self.last_asr = self.last_mt = "-"
 
     def load(self) -> None:
-        # Korean unless ARIA_TARGET_LANG says otherwise.
-        self.target_language = os.environ.get("ARIA_TARGET_LANG", "kor_Hang")
         if not self.cloud:
             raise RuntimeError("Groq API 키가 없습니다 (~/.config/realtime-subtitles/groq_key.txt)")
 
@@ -340,7 +325,7 @@ class Engines:
         can't deliver now (limit, refusal) keeps its Japanese text ("ja") and is retried later.
         """
         out = [None] * len(lines)
-        if lines and self.target_language == "kor_Hang":
+        if lines:
             from .groq_client import GroqUnavailable
             try:
                 out = self.groq.translate(lines, context)
@@ -375,7 +360,6 @@ class Job:
     covered: list = field(default_factory=list)    # merged [[a, b], ...] processed ranges
     want_pos: float = 0.0
     playing: bool = True            # viewer's video is playing in a visible tab
-    playing_reported: bool = False  # client sent "playing" (userscript 2.6+)
     playback_anchor: Optional[float] = None
     stream_retry_at: float = 0.0
     restart_stream: bool = False
@@ -498,7 +482,7 @@ class StreamAudioBuffer:
 
     def _start(self, command: list[str]) -> None:
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        bufsize=0, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                        bufsize=0)
         self.finished = False
         self.last_progress = time.monotonic()
         self.reader = threading.Thread(target=self._receive, daemon=True)
@@ -609,7 +593,7 @@ class JobManager:
         return True
 
     def poll(self, video_id: str, t: float, source_url: str = "", media: str = "",
-             playing: bool = True, playing_reported: bool = False, retry: bool = False,
+             playing: bool = True, retry: bool = False,
              referer: str = "") -> dict:
         with self.lock:
             job = self.jobs.get(video_id)
@@ -637,7 +621,6 @@ class JobManager:
                 job.viewer_off = False   # any poll means subtitles are on again
                 job.update_playback(max(0.0, t), time.time())
                 job.playing = playing
-                job.playing_reported = playing_reported
                 if job.status == "ready" and job.next_start() is not None:
                     job.status = "queued"
         self.wake.set()
@@ -831,7 +814,7 @@ class JobManager:
         ytdlp = shutil.which("yt-dlp")
         ffmpeg = shutil.which("ffmpeg")
         if not ytdlp or not ffmpeg:
-            raise RuntimeError("yt-dlp 또는 ffmpeg를 찾을 수 없습니다 (scoop install yt-dlp ffmpeg)")
+            raise RuntimeError("yt-dlp 또는 ffmpeg가 없습니다 (setup.sh를 다시 실행하세요)")
         for old in TMP_DIR.glob(f"{job.video_id}.*"):
             old.unlink(missing_ok=True)
         source = job.source_url or f"https://www.youtube.com/watch?v={job.video_id}"
@@ -845,23 +828,21 @@ class JobManager:
             cmd += ["--js-runtimes", "node"]
         cmd += ["--", source]
         t0 = time.perf_counter()
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=600)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         lines = [l for l in r.stdout.splitlines() if l.strip()]
         path = Path(lines[-1].strip()) if lines else None
         if r.returncode != 0 or not path or not path.exists():
             raise RuntimeError(self._download_error(r.stdout + "\n" + r.stderr))
         info(f"YouTubeSubs: {job.video_id} audio downloaded in {time.perf_counter() - t0:.1f}s")
 
-        if DECODE_MODE == "window":
-            duration = self._file_duration(path)
-            shift = self._calibrate_seek(path) if duration > 15 else None
-            if shift is None:
-                warning(f"YouTubeSubs: {job.video_id}: seeking is not sample-exact for this file; "
-                        f"decoding it whole instead")
-            else:
-                job.seek_shift = shift
-        if DECODE_MODE == "window" and job.seek_shift is not None:
+        duration = self._file_duration(path)
+        shift = self._calibrate_seek(path) if duration > 15 else None
+        if shift is None:
+            warning(f"YouTubeSubs: {job.video_id}: seeking is not sample-exact for this file; "
+                    f"decoding it whole instead")
+        else:
+            job.seek_shift = shift
+        if job.seek_shift is not None:
             with job.lock:
                 job.audio_path = path
                 job.audio = None
@@ -873,8 +854,7 @@ class JobManager:
 
         dec = subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(path),
                               "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
-                             capture_output=True,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=600)
+                             capture_output=True, timeout=600)
         path.unlink(missing_ok=True)  # keep nothing on disk but the subtitles
         if dec.returncode != 0 or not dec.stdout:
             raise RuntimeError("음성 디코딩 실패: " + dec.stderr.decode("utf-8", "replace")[-200:])
@@ -893,8 +873,7 @@ class JobManager:
             raise RuntimeError("ffprobe를 찾을 수 없습니다")
         r = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration",
                             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
-                           capture_output=True, text=True, timeout=60,
-                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                           capture_output=True, text=True, timeout=60)
         try:
             duration = float(r.stdout.strip())
         except ValueError:
@@ -909,8 +888,7 @@ class JobManager:
             [self._ffmpeg_executable(), "-nostdin", "-loglevel", "error",
              *seek, "-i", str(path), "-t", f"{length_sec:.3f}",
              "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
-            capture_output=True, timeout=120,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            capture_output=True, timeout=120)
         if dec.returncode != 0:
             raise RuntimeError("음성 디코딩 실패: " + dec.stderr.decode("utf-8", "replace")[-200:])
         return np.frombuffer(dec.stdout[: len(dec.stdout) & ~1], dtype=np.int16)
@@ -975,7 +953,6 @@ class JobManager:
     @staticmethod
     def _master_variants(master_url: str, playlist: str) -> list[tuple[str, bool]]:
         base = urlparse(master_url)
-        directory = base.path.rsplit("/", 1)[0] + "/"
         variants = []
         attributes = ""
         for line in playlist.splitlines():
@@ -1008,8 +985,7 @@ class JobManager:
                  "-user_agent", BROWSER_UA, *(["-referer", referer] if referer else []),
                  "-f", "data", "-i", url,
                  "-map", "0:0", "-c", "copy", "-f", "data", "-"],
-                capture_output=True, timeout=12,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                capture_output=True, timeout=12)
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
             return ""
         return response.stdout.decode("utf-8-sig", "replace") if response.returncode == 0 else ""
@@ -1059,8 +1035,7 @@ class JobManager:
                     result = subprocess.run(
                         [probe, "-v", "error", *self._media_input(url, referer), "-show_entries",
                          "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"],
-                        capture_output=True, timeout=25,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        capture_output=True, timeout=25)
                     duration = float(result.stdout.strip()) if result.returncode == 0 else 0.0
                 except (ValueError, subprocess.TimeoutExpired):
                     continue
@@ -1529,7 +1504,6 @@ class Handler(BaseHTTPRequestHandler):
                 jobs = list(self.manager.jobs.values())
             self._json(200, {"jobs": [{
                 "key": j.video_id, "status": j.status, "playing": j.playing,
-                "script_2_6": j.playing_reported,
                 "position": round(j.want_pos, 1), "ready_ahead": round(j.ahead(), 1),
                 "seconds_since_poll": round(now - j.last_poll, 1), "cues": len(j.cues),
             } for j in sorted(jobs, key=lambda j: -j.last_poll)]})
@@ -1544,15 +1518,12 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/subs":
             q = parse_qs(url.query)
             page = (q.get("url") or [""])[0]
-            vid = (q.get("v") or [""])[0]
             if page:
                 resolved = resolve_source(page)
                 if not resolved:
                     self._json(400, {"error": "unsupported url"})
                     return
                 key, source = resolved
-            elif VIDEO_ID_RE.match(vid):  # older userscript (YouTube only)
-                key, source = vid, f"https://www.youtube.com/watch?v={vid}"
             else:
                 self._json(400, {"error": "missing url"})
                 return
@@ -1570,7 +1541,6 @@ class Handler(BaseHTTPRequestHandler):
             # player is playing, used when it points to a public host.
             raw_media = (q.get("media") or [""])[0]
             media = "" if VIDEO_ID_RE.match(key) else public_media_url(raw_media)
-            # Older userscripts don't send "playing"; treat them as playing.
             playing = (q.get("playing") or ["1"])[0] != "0"
             retry = (q.get("retry") or ["0"])[0] == "1"
             for hook in SUBS_HOOKS:
@@ -1578,7 +1548,7 @@ class Handler(BaseHTTPRequestHandler):
                 if answer is not None:
                     self._json(200, answer)
                     return
-            data = self.manager.poll(key, t, source, media, playing, "playing" in q, retry,
+            data = self.manager.poll(key, t, source, media, playing, retry,
                                      referer=page_referer(source))
             if (q.get("win") or ["0"])[0] == "1":
                 # Mobile clients poll every second: send only cues near the viewer.
@@ -1590,7 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ROUTES:
             ROUTES[url.path](self, parse_qs(url.query))
             return
-        if url.path in ("/aria.user.js", "/aria-youtube.user.js"):
+        if url.path == "/aria.user.js":
             # Opening this in the browser lets Tampermonkey / Userscripts install the script,
             # preconfigured with this server's address (and the token for Wi-Fi devices).
             self._userscript()
@@ -1608,21 +1578,18 @@ LOG_DIR = PROJECT_ROOT / "logs"
 
 # Finished subtitles (cache/youtube/<id>.json) are kept across restarts so a video watched
 # again needs no recognition or translation; ones unused for SUBS_KEEP_DAYS are removed.
-# ARIA_CLEAR_SUBS=1 restores the old behaviour (subtitles deleted with the session).
 SUBS_KEEP_DAYS = 7
-CLEAR_SUBS = os.environ.get("ARIA_CLEAR_SUBS") == "1"
 
 
 def _session_files() -> list:
     files = []
-    cache_patterns = ("*.json", "*.tmp") if CLEAR_SUBS else ("*.tmp",)
     for pattern_dir, patterns in ((LOG_DIR, ("*.log",)),
-                                  (CACHE_DIR, cache_patterns),
+                                  (CACHE_DIR, ("*.tmp",)),
                                   (TMP_DIR, ("*",))):
         if pattern_dir.is_dir():
             for pat in patterns:
                 files += [p for p in pattern_dir.glob(pat) if p.is_file()]
-    if not CLEAR_SUBS and CACHE_DIR.is_dir():
+    if CACHE_DIR.is_dir():
         too_old = time.time() - SUBS_KEEP_DAYS * 86400
         files += [p for p in CACHE_DIR.glob("*.json") if p.is_file() and p.stat().st_mtime < too_old]
     return files
@@ -1712,7 +1679,6 @@ def _stop_with_terminal(server) -> None:
 
 
 def main() -> None:
-    resume_session = os.environ.pop("ARIA_RESUME_SESSION", "") == "1"
     # Take the port first: if another server is already running, leave its files alone
     # (no start-up cleanup, no exit cleanup) and quit.
     try:
@@ -1722,7 +1688,7 @@ def main() -> None:
         info(f"YouTubeSubs: port {PORT} in use: {e}")
         sys.exit(1)
     load_plugins()                      # before the cleanup: plugins may add CLEANUP_HOOKS
-    removed, freed = (0, 0) if resume_session else cleanup_session_files(keep_current_log=True)
+    removed, freed = cleanup_session_files(keep_current_log=True)
     if removed:
         info(f"YouTubeSubs: removed {removed} leftover files ({freed / 1e6:.1f} MB) from the last session")
     _install_exit_cleanup()
@@ -1731,14 +1697,13 @@ def main() -> None:
     Handler.manager = manager
     Handler.token = load_access_token()
     if engines.cloud:
-        print("자막 서버 켜짐 (끄려면 Ctrl+C)")
+        print("자막 서버 켜짐 (끄려면 Ctrl+C)", flush=True)
     else:
         print("Groq 키가 없어 자막을 만들 수 없습니다 (~/.config/realtime-subtitles/groq_key.txt)")
     if LAN_MODE:
         print("Wi-Fi 모드: 다른 기기에서 이 주소를 여세요 (남에게 공유 금지)")
         for a in lan_addresses() or ["<이 기기의 IP 주소>"]:
             print(f"  http://{a}:{PORT}/aria.user.js?k={Handler.token}")
-    info(f"YouTubeSubs: audio decode mode = {DECODE_MODE}")
     info(f"YouTubeSubs: listening on http://{HOST}:{PORT}")
     _stop_with_terminal(server)
     try:

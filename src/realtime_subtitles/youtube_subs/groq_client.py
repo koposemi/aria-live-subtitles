@@ -170,7 +170,7 @@ class GroqPool:
         raise GroqUnavailable("모든 Groq 키가 한도에 도달했습니다")
 
     # ---- speech recognition
-    def transcribe(self, audio: np.ndarray, words: bool = False, prompt: str = "", model: str = "") -> list:
+    def transcribe(self, audio: np.ndarray, words: bool = False) -> list:
         """Japanese speech -> segments with .start/.end/.text (seconds from window start)."""
         pcm = np.clip(audio * 32768.0, -32768, 32767).astype(np.int16)
         wav = io.BytesIO()
@@ -180,12 +180,10 @@ class GroqPool:
             w.setframerate(SAMPLE_RATE)
             w.writeframes(pcm.tobytes())
         boundary = uuid.uuid4().hex
-        model = model or ASR_MODEL
+        model = ASR_MODEL
         fields = [("model", model), ("language", "ja"), ("response_format", "verbose_json"),
                   ("temperature", "0"), ("timestamp_granularities[]", "segment")]
-        if prompt:                      # treated by Whisper as preceding text: biases words/style
-            fields.append(("prompt", prompt))
-        if words:       # word-level times for precisely timed, short subtitle lines (file_subs.py)
+        if words:       # word-level times for precisely timed, short subtitle lines 
             fields.append(("timestamp_granularities[]", "word"))
         parts = []
         for name, value in fields:

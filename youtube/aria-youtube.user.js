@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.5.5
+// @version      3.5.6
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -17,10 +17,7 @@
 // ==/UserScript==
 //
 // 다른 영상 사이트에서도 쓰려면 위에 "// @match https://사이트주소/*" 줄을 추가하세요.
-// 모든 사이트에서 켜려면 "// @match *://*/*" 한 줄이면 됩니다.
-// 스크립트가 플레이어가 실제로 재생 중인 스트림 주소(m3u8/mp4)를 찾아 자막 서버에 보내므로
-// yt-dlp가 모르는 사이트도 동작합니다. DRM 보호 영상(넷플릭스 등)은 불가능합니다.
-// 플레이어가 다른 주소의 iframe 안에 있는 사이트는 그 iframe 주소도 @match에 추가하세요.
+// DRM 보호 영상(넷플릭스 등)은 안 됩니다.
 
 (function () {
   "use strict";
@@ -39,11 +36,7 @@
   let TOKEN = store.get("token", "") || (placeholder(INSTALLED_TOKEN) ? "" : INSTALLED_TOKEN);
   // Display mode: 0 = 한국어, 1 = 일본어+한국어. On/off is the round button on the video.
   let mode = store.get("mode", 0);
-  // v3.5.1: show Korean only. A saved "Japanese + Korean" choice from before is reset once;
-  // after that, tapping the status badge still switches it.
-  if (store.get("modeReset", 0) < 1) { mode = 0; store.set("mode", 0); store.set("modeReset", 1); }
   let enabled = store.get("enabled", true);
-  if (mode === 2) { mode = 0; enabled = false; store.set("mode", 0); store.set("enabled", false); }
   let scale = store.get("scale", 1.0);
 
   if (typeof GM_registerMenuCommand === "function") {
@@ -232,7 +225,7 @@
       badgeText("자막 켬", 1500);
     } else {
       stopServerWork();
-      badgeText("자막 끔 (서버 작업 중지)", 1500);
+      badgeText("자막 끔", 1500);
     }
   }, true);
 
@@ -474,7 +467,7 @@
     const t = video.currentTime;
     const ready = (status.covered || []).some(([a, b]) => a <= t + 0.5 && t < b);
     if (status.status === "error") {
-      badgeText("⚠ " + (status.message || "오류") + " (탭하여 재시도)");
+      badgeText((status.message || "오류") + " (탭하면 다시 시도)");
     } else if (status.status === "offline") {
       badgeText("자막 서버에 연결할 수 없음 (Termux에서 aria 실행)");
     } else if (!ready && status.status !== "done") {
