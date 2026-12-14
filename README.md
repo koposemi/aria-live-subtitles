@@ -46,7 +46,7 @@ Termux를 다시 열면 서버가 켜집니다. Firefox에서 `http://127.0.0.1:
 | `ARIA_EXTRA_MATCH` | | 스크립트가 동작할 사이트 추가 (공백으로 구분) |
 | `ARIA_PLUGINS` | | 확장 모듈 (`package.module,...`) |
 | `ARIA_USERSCRIPT` | | 다른 브라우저 스크립트 파일을 제공 |
-| `ARIA_CACHE_DIR` | `cache/youtube` | 자막 캐시 위치 (3일 보관) |
+| `ARIA_CACHE_DIR` | `cache/youtube` | 자막 캐시 위치 (7일 보관) |
 
 ## 확장 모듈
 

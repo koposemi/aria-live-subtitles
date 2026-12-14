@@ -1577,9 +1577,11 @@ def lan_addresses() -> list:
 #   - append fn(manager, page_url, media_url) -> dict | None to hooks.SUBS_HOOKS: a dict is sent as
 #     the /subs answer instead of making subtitles (None = carry on normally);
 #   - add "/path": fn(handler, query) to hooks.ROUTES for extra GET endpoints;
+#   - append fn(keep_days) -> (files, bytes) to hooks.CLEANUP_HOOKS: run with the start/exit
+#     cleanup to delete the plugin's own files older than keep_days;
 #   - append fn(lines) -> str to groq_client.PROMPT_EXTRAS (text added to the translation
 #     instructions) or set groq_client.GLOSSARY_ENTRIES.
-from .hooks import SUBS_HOOKS, ROUTES   # noqa: E402  (shared with plugins)
+from .hooks import SUBS_HOOKS, ROUTES, CLEANUP_HOOKS   # noqa: E402  (shared with plugins)
 
 
 def load_plugins() -> None:
@@ -1790,7 +1792,7 @@ LOG_DIR = PROJECT_ROOT / "logs"
 # Finished subtitles (cache/youtube/<id>.json) are kept across restarts so a video watched
 # again needs no recognition or translation; ones unused for SUBS_KEEP_DAYS are removed.
 # ARIA_CLEAR_SUBS=1 restores the old behaviour (subtitles deleted with the session).
-SUBS_KEEP_DAYS = 3
+SUBS_KEEP_DAYS = 7
 CLEAR_SUBS = os.environ.get("ARIA_CLEAR_SUBS") == "1"
 
 
@@ -1837,6 +1839,13 @@ def cleanup_session_files(keep_current_log: bool) -> tuple:
             size += s
         except OSError:
             pass  # in use by another process; removed next time
+    for hook in CLEANUP_HOOKS:          # plugins' own old files (same age limit)
+        try:
+            c, b = hook(SUBS_KEEP_DAYS)
+            count += c
+            size += b
+        except Exception as e:
+            warning(f"cleanup hook failed: {e}")
     return count, size
 
 
@@ -1876,11 +1885,11 @@ def main() -> None:
     except OSError as e:
         print(f"포트 {PORT}를 열 수 없습니다. 서버가 이미 실행 중인지 확인하세요. ({e})")
         sys.exit(1)
+    load_plugins()                      # before the cleanup: plugins may add CLEANUP_HOOKS
     removed, freed = (0, 0) if resume_session else cleanup_session_files(keep_current_log=True)
     if removed:
         info(f"YouTubeSubs: removed {removed} leftover files ({freed / 1e6:.1f} MB) from the last session")
     _install_exit_cleanup()
-    load_plugins()
     engines = Engines()
     manager = JobManager(engines)
     Handler.manager = manager
