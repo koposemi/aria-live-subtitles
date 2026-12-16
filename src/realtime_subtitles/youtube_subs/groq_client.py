@@ -142,14 +142,14 @@ class GroqPool:
                 except urllib.error.HTTPError as e:
                     detail = e.read().decode("utf-8", "replace")[:300]
                     if e.code == 429:
-                        wait = (float(e.headers.get("retry-after") or 0)
-                                or _reset_seconds(e.headers.get("x-ratelimit-reset-tokens", ""))
-                                or _reset_seconds(e.headers.get("x-ratelimit-reset-requests", ""))
-                                or 60.0)
+                        rest_sec = (float(e.headers.get("retry-after") or 0)
+                                    or _reset_seconds(e.headers.get("x-ratelimit-reset-tokens", ""))
+                                    or _reset_seconds(e.headers.get("x-ratelimit-reset-requests", ""))
+                                    or 60.0)
                         with self.lock:
-                            self.rest_until[(idx, model)] = time.time() + wait
-                        warning(f"Groq: key {idx + 1} rate-limited on {model} for {wait:.0f}s")
-                        soonest = time.time() + wait if soonest is None else min(soonest, time.time() + wait)
+                            self.rest_until[(idx, model)] = time.time() + rest_sec
+                        warning(f"Groq: key {idx + 1} rate-limited on {model} for {rest_sec:.0f}s")
+                        soonest = time.time() + rest_sec if soonest is None else min(soonest, time.time() + rest_sec)
                         continue
                     if e.code in (401, 403):
                         warning(f"Groq: key {idx + 1} refused ({e.code}); skipping it for 1 hour")
