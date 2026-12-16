@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.5.7
+// @version      3.5.9
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -46,6 +46,7 @@
       const t = prompt("접속 토큰 (이 기기의 서버면 비워두세요)", TOKEN);
       if (t !== null) { TOKEN = t.trim(); store.set("token", TOKEN); }
     });
+    GM_registerMenuCommand("일본어 같이 보기 켬/끔", switchMode);
     GM_registerMenuCommand("자막 크게", () => { scale = Math.min(2.5, scale + 0.15); store.set("scale", scale); });
     GM_registerMenuCommand("자막 작게", () => { scale = Math.max(0.5, scale - 0.15); store.set("scale", scale); });
   }
@@ -206,10 +207,13 @@
     ev.stopPropagation();
     ev.preventDefault();
     if (status.status === "error") { retryNext = true; badgeText("다시 시도 중…"); return; }
+    switchMode();
+  }, true);
+  function switchMode() {
     mode = (mode + 1) % 2;
     store.set("mode", mode);
     badgeText(["자막: 한국어", "자막: 일본어+한국어"][mode], 2500);
-  }, true);
+  }
 
   // Keep taps on the button from reaching the player (which would pause/seek).
   for (const type of ["pointerdown", "pointerup", "touchstart", "touchend", "mousedown", "mouseup", "dblclick"]) {
@@ -304,6 +308,7 @@
       if (g.state === "hold" || g.held) video.playbackRate = g.rate;
       if (g.state === "seek" && apply) video.currentTime = g.target;
     }
+    if (g.state === "hold") badgeHideAt = 0;   // remove the "2x while held" note
     g = null;
   }
   if (!isYouTube) {
@@ -414,7 +419,8 @@
     const video = findVideo();
     // "disabled": the server does not serve this browser (desktop): show nothing at all.
     if (!video || status.status === "disabled") { root.style.display = "none"; return; }
-    if (!pageKeyUrl()) { root.style.display = "none"; return; }   // not a video page
+    const key = pageKeyUrl();
+    if (!key) { root.style.display = "none"; return; }   // not a video page
     const parent = mountPoint(video);
     if (root.parentNode !== parent) parent.appendChild(root);
     const r = video.getBoundingClientRect();
@@ -442,11 +448,11 @@
       line.style.bottom = Math.round(below + ph * (isYouTube && !document.fullscreenElement ? 0.12 : 0.08)) + "px";
     }
 
-    // Turned off (or nothing fetched yet): only the ON/OFF button stays on screen.
+    // Turned off (or nothing fetched yet for this video): only the ON/OFF button stays on screen.
     toggle.style.display = adPlaying() ? "none" : "flex";
     if (!isYouTube) rateBtn.style.display = adPlaying() ? "none" : "flex";
     paintControls(video);
-    if (!enabled || !currentKey) {
+    if (!enabled || key !== currentKey) {
       line.style.display = "none";
       if (!(badgeHideAt && performance.now() < badgeHideAt)) badge.style.display = "none";
       return;
@@ -536,7 +542,8 @@
       : status.status === "offline" ? 4000 : (active ? 1000 : 5000);
     const done = status.status === "done" && cueWindow && video &&
       video.currentTime > cueWindow[0] + 5 && video.currentTime < cueWindow[1] - 60;
-    if (now - lastPoll < (done ? 10000 : interval)) return;
+    const newVideo = pageKeyUrl() !== currentKey;   // moved to another video: don't wait
+    if (!newVideo && now - lastPoll < (done ? 10000 : interval)) return;
     lastPoll = now;
     polling = true;
     try { await poll(); } finally { polling = false; }

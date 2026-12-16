@@ -4,8 +4,8 @@ Japanese -> Korean subtitle translation (LLM).
 
 Keys are read from ~/.config/realtime-subtitles/groq_key.txt, one per line (blank lines and
 lines starting with # are ignored). When a key hits a rate limit (HTTP 429) it rests until
-the time Groq names and the next key is used. Every caller falls back to the local models
-when no key can answer, so subtitles never stop because of the cloud.
+the time Groq names and the next key is used. GroqUnavailable is raised when no key can
+answer; callers retry later.
 """
 
 from __future__ import annotations
@@ -48,7 +48,11 @@ SAMPLE_RATE = 16000
 
 
 class GroqUnavailable(RuntimeError):
-    """No key could answer now (missing, rate-limited or network down): use local models."""
+    """No key could give a usable answer now: retry later."""
+
+
+class GroqBusy(GroqUnavailable):
+    """Every key is rate-limited, or the network is down: the same request works later."""
 
 
 def _reset_seconds(value: str) -> float:
@@ -161,13 +165,13 @@ class GroqPool:
                     warning(f"Groq: HTTP {e.code} on {model}: {detail[:120]}")
                     raise GroqUnavailable(f"Groq HTTP {e.code}") from e
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-                    raise GroqUnavailable(f"Groq 연결 실패: {e}") from e
+                    raise GroqBusy(f"Groq 연결 실패: {e}") from e
             # Every key is resting: a per-minute limit resets in seconds, so wait once.
             if wait and attempt == 0 and soonest is not None and soonest - time.time() <= SHORT_WAIT_SEC:
                 time.sleep(max(0.0, soonest - time.time()) + 0.2)
                 continue
             break
-        raise GroqUnavailable("모든 Groq 키가 한도에 도달했습니다")
+        raise GroqBusy("모든 Groq 키가 한도에 도달했습니다")
 
     # ---- speech recognition
     def transcribe(self, audio: np.ndarray, words: bool = False) -> list:
@@ -293,7 +297,7 @@ def glossary_text(lines: list[str], mode: str) -> str:
 
 
 class Segment:
-    """Same fields the server reads from faster-whisper segments (+ the words with their times)."""
+    """One recognised piece of speech and its words with their times."""
     __slots__ = ("start", "end", "text", "words")
 
     def __init__(self, start: float, end: float, text: str) -> None:
@@ -311,7 +315,7 @@ def fix_word_times(words: list) -> list:
     out = []
     for s, e, w in words:
         est = max(0.3, 0.16 * len(_norm(w)) + 0.15)
-        if e - s > max(0.7, est * 2.0):        # thresholds tuned on 24 videos (tools/train/timing_check.py)
+        if e - s > max(0.7, est * 2.0):        # thresholds tuned on 24 videos
             s = e - est
         out.append((s, e, w))
     return out
@@ -320,7 +324,7 @@ def fix_word_times(words: list) -> list:
 # Phrases Whisper is known to invent over silence/music in Japanese videos.
 HALLUCINATION_RE = re.compile(
     r"(ご視聴ありがとうございました|チャンネル登録(を)?お願いします|字幕(は|作成)|"
-    r"ご覧いただきありがとうございます|最後までご視聴|おやすみなさい。?$)")
+    r"ご覧いただきありがとうございます|最後までご視聴|^おやすみなさい。?$)")   # alone; kept inside a sentence
 
 MT_SYSTEM = (
     "당신은 일본어 영상의 한국어 자막 번역가입니다. 입력은 음성 인식 결과라서 구두점이 없거나 "

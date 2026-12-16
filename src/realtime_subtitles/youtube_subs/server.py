@@ -35,6 +35,7 @@ import numpy as np
 
 from ..logger import info, warning, error
 from . import groq_client
+from .groq_client import GroqUnavailable
 
 # Wi-Fi mode (ARIA_LAN=1): listen on the local network so other devices on the same
 # Wi-Fi can connect. Requests from other devices must carry the access token (?k=...).
@@ -100,6 +101,8 @@ def resolve_source(page_url: str) -> Optional[tuple]:
         return None
     clean = u._replace(fragment="").geturl()
     return "u_" + hashlib.sha1(clean.encode("utf-8")).hexdigest()[:20], clean
+
+
 # Streams some players expose only as "<base>/playlist.m3u8" also offer a 480p variant
 # at a fixed path; tried as an extra candidate for that CDN.
 FIXED_VARIANT_HOST = "surrit.com"
@@ -232,7 +235,8 @@ def words_to_lines(words: list, offset: float) -> list:
         # Immediate line end only on punctuation or an unmistakable ending (です/ます/...); a
         # one-character ending (だ, た, な ...) may be inside a word ("ただいま"), so it only ends
         # the line when a pause follows (checked above).
-        if text[-1] in PUNCT_END or (text[-1] in PUNCT_SOFT and len(text) >= 8)                 or (len(text) >= 7 and LONG_END_RE.search(text)):
+        if (text[-1] in PUNCT_END or (text[-1] in PUNCT_SOFT and len(text) >= 8)
+                or (len(text) >= 7 and LONG_END_RE.search(text))):
             flush(cur)
             cur = []
     flush(cur)
@@ -241,22 +245,21 @@ def words_to_lines(words: list, offset: float) -> list:
         core = re.sub(r"[、。．,.!！?？…\s「」『』()（）]", "", ln[2])
         if not core:                                   # punctuation only
             continue
-        if merged and len(core) <= 2 and ln[0] - merged[-1][1] < 2.5 and len(merged[-1][2]) < 24                 and merged[-1][2][-1] not in PUNCT_END:
+        if (merged and len(core) <= 2 and ln[0] - merged[-1][1] < 2.5 and len(merged[-1][2]) < 24
+                and merged[-1][2][-1] not in PUNCT_END):
             merged[-1][1], merged[-1][2] = ln[1], merged[-1][2] + ln[2]
         else:
             merged.append(ln)
     return [tuple(x) for x in merged]
 
 
-# Split points inside one subtitle line: after sentence-ending punctuation.
-
-
 # --------------------------------------------------------------------------- speech detection
 
-def _energy_regions(audio: np.ndarray, min_silence_ms: int, pad_ms: int) -> list:
-    """Speech regions from loudness alone (numpy only), used when faster-whisper's
-    neural detector isn't installed (Android). Roughly: frames louder than a threshold
-    relative to the loudest parts, joined across short gaps."""
+def speech_regions(audio: np.ndarray, min_silence_ms: int = 500, pad_ms: int = 80) -> list:
+    """[{"start": sample, "end": sample}, ...] of speech in 16 kHz float audio.
+
+    From loudness alone: frames louder than a threshold relative to the loudest parts,
+    joined across short gaps."""
     frame = SAMPLE_RATE * 30 // 1000
     n = len(audio) // frame
     if n == 0:
@@ -284,19 +287,13 @@ def _energy_regions(audio: np.ndarray, min_silence_ms: int, pad_ms: int) -> list
             for a, b in regions if (b - a) * 30 >= 120]
 
 
-def speech_regions(audio: np.ndarray, min_silence_ms: int = 500, pad_ms: int = 80) -> list:
-    """[{"start": sample, "end": sample}, ...] of speech in 16 kHz float audio."""
-    return _energy_regions(audio, min_silence_ms, pad_ms)
-
-
 # --------------------------------------------------------------------------- models
 
 class Engines:
     """Groq recognition + translation, shared by all jobs (one worker uses them)."""
 
     def __init__(self) -> None:
-        from .groq_client import GroqPool
-        self.groq = GroqPool()
+        self.groq = groq_client.GroqPool()
         self.cloud = self.groq.available
         self.last_asr = self.last_mt = "-"
 
@@ -305,7 +302,6 @@ class Engines:
             raise RuntimeError("Groq API 키가 없습니다 (~/.config/realtime-subtitles/groq_key.txt)")
 
     def transcribe(self, audio: np.ndarray):
-        from .groq_client import GroqUnavailable
         # No speech (music, silence): send nothing. Saves quota and avoids Whisper
         # inventing text over silence.
         if not speech_regions(audio, min_silence_ms=500):
@@ -326,7 +322,6 @@ class Engines:
         """
         out = [None] * len(lines)
         if lines:
-            from .groq_client import GroqUnavailable
             try:
                 out = self.groq.translate(lines, context)
             except GroqUnavailable as e:
@@ -456,6 +451,7 @@ class Job:
 
 class StreamReadError(RuntimeError):
     """A stream interruption that can be retried from the current subtitle position."""
+
 
 class CloudUnavailable(RuntimeError):
     """Groq can't answer now (limits, internet): retry later."""
@@ -663,6 +659,7 @@ class JobManager:
             return None
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
+            os.utime(p)     # watched again: SUBS_KEEP_DAYS counts from the last use
             if d.get("cue_timing_version") != CUE_TIMING_VERSION:
                 return None
             job = Job(video_id, status=d.get("status", "done"), duration=d.get("duration", 0.0),
@@ -763,7 +760,8 @@ class JobManager:
                 error(f"YouTubeSubs: {job.video_id}: {e}")
                 with job.lock:
                     job.status = "error"
-                    job.message = str(e)
+                    job.message = ("시간이 너무 오래 걸려 중단했습니다"
+                                   if isinstance(e, subprocess.TimeoutExpired) else str(e))
 
     def _release_idle(self) -> None:
         """Free decoded audio of videos nobody has watched for a while."""
@@ -826,8 +824,11 @@ class JobManager:
             old.unlink(missing_ok=True)
         source = job.source_url or f"https://www.youtube.com/watch?v={job.video_id}"
         cmd = [ytdlp, "--no-playlist", "--no-progress", "--http-chunk-size", "10M",
-               # audio only when the site offers it; otherwise the smallest full file
-               "-f", "worstaudio[acodec=opus]/worstaudio/bestaudio/worst/best",
+               # Audio only when the site offers it, otherwise the smallest full file. Sorted by
+               # original language first, then small size: "worstaudio" picks a dubbed track
+               # (French, ...) on videos with several audio languages.
+               "-S", "lang,+size,+br,+res",
+               "-f", "bestaudio[acodec=opus]/bestaudio/best",
                "--match-filter", "!is_live",
                "-o", str(TMP_DIR / f"{job.video_id}.%(ext)s"),
                "--print", "after_move:filepath"]
@@ -848,9 +849,8 @@ class JobManager:
             warning(f"YouTubeSubs: {job.video_id}: seeking is not sample-exact for this file; "
                     f"decoding it whole instead")
         else:
-            job.seek_shift = shift
-        if job.seek_shift is not None:
             with job.lock:
+                job.seek_shift = shift
                 job.audio_path = path
                 job.audio = None
                 job.duration = duration
@@ -1143,12 +1143,6 @@ class JobManager:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("ffmpeg를 찾을 수 없습니다")
-        # Killing a Scoop shim can leave the underlying FFmpeg process running.
-        shim = Path(ffmpeg).with_suffix(".shim")
-        if shim.is_file():
-            match = re.search(r'^path\s*=\s*"([^"]+)"', shim.read_text(encoding="utf-8-sig"), re.M)
-            if match and Path(match[1]).is_file():
-                ffmpeg = match[1]
         return ffmpeg
 
     def _stream_command(self, url: str, start: int, end: int, referer: str = "") -> list[str]:
@@ -1374,8 +1368,6 @@ def lan_addresses() -> list:
 
     Link-local (169.254.x) and loopback addresses are skipped.
     """
-    import socket
-
     def usable(addr: str) -> bool:
         try:
             ip = ipaddress.ip_address(addr)
@@ -1702,7 +1694,7 @@ def main() -> None:
     engines = Engines()
     manager = JobManager(engines)
     Handler.manager = manager
-    Handler.token = load_access_token()
+    Handler.token = load_access_token() if LAN_MODE else ""
     if engines.cloud:
         print("자막 서버 켜짐 (끄려면 Ctrl+C)", flush=True)
     else:
@@ -1716,7 +1708,10 @@ def main() -> None:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        pass
+        # start.sh took the wake lock; Termux stays open after Ctrl+C, so give it back.
+        unlock = shutil.which("termux-wake-unlock")
+        if unlock:
+            subprocess.Popen([unlock], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     finally:
         server.server_close()
         manager._close_streams()
