@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.6.0
+// @version      3.6.1
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
