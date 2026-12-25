@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.6.1
+// @version      3.6.2
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -126,30 +126,50 @@
   // The script starts at document-start so it sees the player's first requests.
   const HLS_RE = /\.m3u8(?:[?#]|$)/i;
   const FILE_RE = /\.(?:mp4|m4v|webm|mov|mkv|m4a|mp3|aac|ogg|opus)(?:[?#]|$)/i;
-  const seen = [];   // {url, at, hls}
-  function noteMedia(url) {
+  const seen = [];   // {url, at, hls}; at = when the page last asked for it
+  function noteMedia(url, at) {
     if (isYouTube || typeof url !== "string" || !/^https?:\/\//i.test(url)) return;
     const hls = HLS_RE.test(url);
     if (!hls && !FILE_RE.test(url)) return;
-    if (seen.some((m) => m.url === url)) return;
-    seen.push({ url, at: performance.now(), hls });
+    if (serverList().some((s) => url.startsWith(s + "/subs?"))) return;   // our own requests
+    const known = seen.find((m) => m.url === url);
+    if (known) { known.at = Math.max(known.at, at); return; }
+    seen.push({ url, at, hls });
     if (seen.length > 200) seen.shift();
   }
   if (!isYouTube) {
     try { performance.setResourceTimingBufferSize(5000); } catch (e) { /* ignore */ }
     try {
-      new PerformanceObserver((list) => list.getEntries().forEach((e) => noteMedia(e.name)))
+      new PerformanceObserver((list) => list.getEntries().forEach((e) => noteMedia(e.name, e.startTime)))
         .observe({ type: "resource", buffered: true });
     } catch (e) { /* older browser: scanned in mediaUrl() */ }
   }
   let mediaSince = 0;   // only streams loaded for the current page/video
+  const wrongMedia = new Set();   // streams the server found to be other clips (previews, ads)
+
+  // Which video the subtitles are for. Normally the page address; but a page can change its
+  // address while the same video plays on, and then the video keeps its subtitles.
+  const srcOf = (video) => video.currentSrc || video.src || "";
+  let lastUrl = null, urlChangedAt = 0;      // address changes without a page load
+  let playingSrc = "", playingSince = 0;     // source the current subtitles are for
+  function pageAddress() {
+    const key = pageKeyUrl();
+    if (key !== lastUrl) { if (lastUrl !== null) urlChangedAt = performance.now(); lastUrl = key; }
+    return key;
+  }
+  function videoKey(video) {
+    const key = pageAddress();
+    if (isYouTube || !key || !currentKey || key === currentKey) return key;
+    // The source was there well before the address changed: not a new video's.
+    return playingSrc && srcOf(video) === playingSrc && urlChangedAt - playingSince > 5000 ? currentKey : key;
+  }
 
   function mediaUrl(video) {
     if (isYouTube || !video) return "";
-    const src = video.currentSrc || video.src || "";
+    const src = srcOf(video);
     if (/^https?:\/\//i.test(src)) return src;   // plain file, or native HLS
-    try { performance.getEntriesByType("resource").forEach((e) => noteMedia(e.name)); } catch (e) { /* ignore */ }
-    const fresh = seen.filter((m) => m.at >= mediaSince);
+    try { performance.getEntriesByType("resource").forEach((e) => noteMedia(e.name, e.startTime)); } catch (e) { /* ignore */ }
+    const fresh = seen.filter((m) => m.at >= mediaSince && !wrongMedia.has(m.url));
     // A player loads its master playlist first, then variant/segment playlists.
     const hls = fresh.filter((m) => m.hls);
     const named = hls.find((m) => /master|playlist|index|manifest/i.test(m.url));
@@ -384,7 +404,7 @@
   // Tell the server to stop working on this video now (it would otherwise go on
   // for up to a minute after the last request).
   function stopServerWork() {
-    const key = pageKeyUrl();
+    const key = currentKey || pageKeyUrl();
     if (!key) return;
     const q = new URLSearchParams({ url: key, off: "1" });
     if (TOKEN) q.set("k", TOKEN);
@@ -425,7 +445,7 @@
     const video = findVideo();
     // "disabled": the server does not serve this browser (desktop): show nothing at all.
     if (!video || status.status === "disabled") { root.style.display = "none"; return; }
-    const key = pageKeyUrl();
+    const key = videoKey(video);
     if (!key) { root.style.display = "none"; return; }   // not a video page
     const parent = mountPoint(video);
     if (root.parentNode !== parent) parent.appendChild(root);
@@ -503,24 +523,29 @@
 
   async function poll() {
     const video = findVideo();
-    const key = pageKeyUrl();
-    if (!video || !key || adPlaying()) return;
+    const key = video && videoKey(video);
+    if (!key || adPlaying()) return;
     if (key !== currentKey) {
       const firstPage = currentKey === null;
       currentKey = key; cues = []; cueWindow = null; status = { status: "idle" }; shownSubs = false;
       videoSeenAt = performance.now();
-      // A new video in a single-page site: forget the previous video's streams. The
-      // first page keeps everything loaded since the page opened.
-      if (!firstPage) mediaSince = Math.max(0, videoSeenAt - 2000);
+      wrongMedia.clear();
+      // A new video in a single-page site: forget the previous video's streams (loaded before
+      // the address changed, or well before this source when that came first). The first page
+      // keeps everything loaded since the page opened.
+      if (!firstPage) mediaSince = srcOf(video) === playingSrc ? playingSince - 10000 : urlChangedAt - 2000;
     }
+    if (srcOf(video) !== playingSrc) { playingSrc = srcOf(video); playingSince = performance.now(); }
     const media = mediaUrl(video);
-    // Off YouTube, give the player a few seconds to request its stream, so the server
-    // doesn't first try (and possibly fail) to download the page with yt-dlp.
-    if (!isYouTube && !media && performance.now() - videoSeenAt < 5000) return;
+    // Off YouTube, give the player a few seconds to request its playlist, so the server
+    // doesn't first try a preview clip, or download the page with yt-dlp.
+    const sure = media && (media === srcOf(video) || HLS_RE.test(media));
+    if (!isYouTube && !sure && performance.now() - videoSeenAt < 5000) return;
     const playing = !video.paused && document.visibilityState === "visible";
     const t = video.currentTime || 0;
     const q = new URLSearchParams({ url: key, t: t.toFixed(2), playing: playing ? "1" : "0", win: "1" });
     if (media) q.set("media", media);
+    if (media && isFinite(video.duration)) q.set("dur", video.duration.toFixed(1));
     // Phones/tablets are served even in "desktop site" mode (desktop User-Agent).
     if (navigator.maxTouchPoints > 0 || "ontouchstart" in window) q.set("touch", "1");
     if (TOKEN) q.set("k", TOKEN);
@@ -530,6 +555,10 @@
       if (key !== currentKey) return;
       if (d.error === "forbidden") { status = { status: "error", message: d.message }; return; }
       if (d.error) { status = { status: "error", message: d.error }; return; }
+      if (d.wrong_media && !wrongMedia.has(d.wrong_media)) {
+        wrongMedia.add(d.wrong_media);
+        if (mediaUrl(video)) { lastPoll = -Infinity; return; }    // offer the next stream at once
+      }
       if (d.status === "skipped" && status.status !== "skipped")
         badgeText("일본어 영상이 아님 (그래도 만들려면 자막 버튼을 껐다 켜기)", 4000);
       status = d;
@@ -541,6 +570,7 @@
   }
 
   async function tick() {
+    const address = pageAddress();     // also while there is no video: notes when it changed
     if (polling || !enabled) return;   // off: no requests, so no quota is used
     const video = findVideo();
     const now = performance.now();
@@ -550,7 +580,7 @@
       : status.status === "offline" ? 4000 : (active ? 1000 : 5000);
     const done = status.status === "done" && cueWindow && video &&
       video.currentTime > cueWindow[0] + 5 && video.currentTime < cueWindow[1] - 60;
-    const newVideo = pageKeyUrl() !== currentKey;   // moved to another video: don't wait
+    const newVideo = (video ? videoKey(video) : address) !== currentKey;   // moved to another video: don't wait
     if (!newVideo && now - lastPoll < (done ? 10000 : interval)) return;
     lastPoll = now;
     polling = true;

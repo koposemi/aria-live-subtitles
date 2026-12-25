@@ -345,6 +345,8 @@ class Job:
     any_language: bool = False      # the viewer wants subtitles though the video is not Japanese
     media_mode: bool = False        # source_url is a stream the phone's player is playing
     referer: str = ""               # Referer header for that stream (the page origin)
+    player_duration: float = 0.0    # length the player shows for the video (0 = not known)
+    wrong_media: str = ""           # stream URL found to be another clip; the script sends the next one
     audio: Optional[np.ndarray] = None
     audio_path: Optional[Path] = None   # window decode mode: downloaded file kept on disk
     seek_shift: Optional[int] = None    # samples a seeked decode is late vs. a decode from 0
@@ -447,6 +449,12 @@ class Job:
                 "cues": list(self.cues),
                 "progress": self.progress(),
             }
+
+
+def too_short(duration: float, player_duration: float) -> bool:
+    """True when a stream can't be what the player shows, e.g. a preview clip from elsewhere on
+    the page. A longer stream is fine: the player may be showing an ad before the video."""
+    return player_duration > 0 and duration + 10 < 0.9 * player_duration
 
 
 class StreamReadError(RuntimeError):
@@ -597,19 +605,28 @@ class JobManager:
 
     def poll(self, video_id: str, t: float, source_url: str = "", media: str = "",
              playing: bool = True, retry: bool = False,
-             referer: str = "") -> dict:
+             referer: str = "", player_duration: float = 0.0) -> dict:
         with self.lock:
             job = self.jobs.get(video_id)
             if job is None:
                 job = self._load_cached(video_id) or Job(video_id)
                 self.jobs[video_id] = job
+            if (media and media != job.source_url and job.duration > 0
+                    and too_short(job.duration, player_duration)):
+                # This job was made from another, shorter clip: start over with the right stream.
+                info(f"YouTubeSubs: {video_id} restarted: made from a {job.duration:.0f}s clip")
+                old = [b for b in (job.stream_audio, job.seek_audio) if b is not None]
+                threading.Thread(target=lambda: [b.close() for b in old], daemon=True).start()
+                job = self.jobs[video_id] = Job(video_id)
             with job.lock:
+                job.player_duration = player_duration
                 # The stream the phone is playing beats asking yt-dlp about the page: it
                 # works on sites yt-dlp doesn't know. A new stream URL (players refresh
                 # signed URLs) is taken while the job is waiting or has failed.
                 if media and job.status in ("queued", "error") and media != job.source_url:
                     job.source_url = media
                     job.media_mode = True
+                    job.wrong_media = ""
                     job.referer = referer
                     job.stream_input = ""
                     job.status = "queued"
@@ -629,6 +646,8 @@ class JobManager:
                     job.status = "queued"
         self.wake.set()
         data = job.to_json()
+        if job.wrong_media:
+            data["wrong_media"] = job.wrong_media
         buffer = job.stream_audio
         working = data["progress"]["working"]
         if buffer is not None and buffer.source == job.stream_input:
@@ -675,6 +694,8 @@ class JobManager:
             return None
 
     def _save(self, job: Job) -> None:
+        if self.jobs.get(job.video_id) is not job:
+            return                          # replaced while its last window was being made
         d = job.to_json()
         d.pop("message", None)
         d.pop("progress", None)
@@ -1043,6 +1064,8 @@ class JobManager:
             job.status = "downloading"
             job.message = "영상 길이 확인 중…"
         referer = job.referer
+        source = job.source_url
+        short = False
         for url, has_aac in self._stream_candidates(job.source_url, referer).items():
             # A complete media playlist already provides duration. Probing its media
             # would download initial segments again before the decoder can start.
@@ -1061,6 +1084,9 @@ class JobManager:
                 except (ValueError, subprocess.TimeoutExpired):
                     continue
             if 0 < duration < float("inf"):
+                if too_short(duration, job.player_duration):
+                    short = True
+                    continue
                 with job.lock:
                     job.duration = duration
                     job.stream_input = url
@@ -1073,6 +1099,11 @@ class JobManager:
                 info(f"YouTubeSubs: {job.video_id} selected {kind} "
                      f"in {time.perf_counter() - started:.1f}s ({method}), {duration / 60:.1f} min")
                 return
+        if short:
+            info(f"YouTubeSubs: {job.video_id} stream is shorter than the video; asking for another")
+            with job.lock:
+                job.wrong_media = source
+            raise RuntimeError("재생 중인 영상의 주소를 찾지 못했습니다")
         raise RuntimeError("재생 중인 영상 스트림을 열지 못했습니다 (길이 확인 실패). "
                            "사이트가 외부 접속을 막고 있을 수 있습니다.")
 
@@ -1576,12 +1607,14 @@ class Handler(BaseHTTPRequestHandler):
                 # The viewer turned subtitles off: stop working on this video now.
                 self._json(200, {"status": "off", "stopped": self.manager.stop(key)})
                 return
-            try:
-                t = float((q.get("t") or ["0"])[0])
-            except ValueError:
-                t = 0.0
-            if not math.isfinite(t):
-                t = 0.0
+            def seconds(name: str) -> float:
+                try:
+                    value = float((q.get(name) or ["0"])[0])
+                except ValueError:
+                    return 0.0
+                return value if math.isfinite(value) else 0.0
+
+            t = seconds("t")
             # YouTube audio always comes from yt-dlp; other sites may send the stream their
             # player is playing, used when it points to a public host.
             raw_media = (q.get("media") or [""])[0]
@@ -1594,7 +1627,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, answer)
                     return
             data = self.manager.poll(key, t, source, media, playing, retry,
-                                     referer=page_referer(source))
+                                     referer=page_referer(source), player_duration=seconds("dur"))
             if (q.get("win") or ["0"])[0] == "1":
                 # Mobile clients poll every second: send only cues near the viewer.
                 lo, hi = t - CUE_WINDOW_BEHIND, t + CUE_WINDOW_AHEAD
