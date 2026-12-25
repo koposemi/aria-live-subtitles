@@ -2,9 +2,9 @@
 ARIA YouTube subtitle server.
 
 Runs on http://127.0.0.1:8765. The browser userscript sends the video id and
-the current playback time; the server gets the video's audio with yt-dlp/ffmpeg,
-then recognises (Groq Whisper) and translates (Groq LLM) it in 30 s windows,
-starting at the viewer's position and working ahead of playback.
+the current playback time; the server reads the video's audio with ffmpeg (links to
+YouTube audio come from yt-dlp), then recognises (Groq Whisper) and translates (Groq
+LLM) it in 30 s windows, starting at the viewer's position and working ahead of playback.
 Finished subtitles are cached in <project>/cache/youtube/<id>.json.
 
 Run with:  python -m realtime_subtitles.youtube_subs.server
@@ -37,6 +37,7 @@ from ..logger import info, warning, error
 from . import groq_client
 from .groq_client import GroqBusy, GroqUnavailable
 from .hooks import SUBS_HOOKS, ROUTES, CLEANUP_HOOKS, SOUND_WORDS, LOW_VARIANTS  # shared with plugins
+from .youtube_links import FFMPEG_PIECES, FORMAT, FORMAT_SORT, LinkError, YouTubeLinks
 
 # Wi-Fi mode (ARIA_LAN=1): listen on the local network so other devices on the same
 # Wi-Fi can connect. Requests from other devices must carry the access token (?k=...).
@@ -58,8 +59,11 @@ SAMPLE_RATE = 16000
 BLOCK_SEC = 10 * 60
 STREAM_READ_TIMEOUT_SEC = 40
 STREAM_SEEK_GAP_SEC = 30
+STREAM_TAIL_SEC = 2        # sound this much shorter than its video is complete
+LINK_TRIES = 3             # YouTube links that fail in a row before the file is downloaded instead
 CUE_TIMING_VERSION = 1
 WINDOW_SEC = 30.0          # audio recognised per step
+FIRST_WINDOW_SEC = 12.0    # the step the viewer is waiting for
 LOOKBEHIND_SEC = 2.0       # start a little before the viewer's position
 MAX_SENTENCE_CHARS = 40    # merge Whisper pieces into sentences up to this length
 MERGE_GAP_SEC = 0.6        # pieces closer than this may belong to one sentence
@@ -110,6 +114,9 @@ def resolve_source(page_url: str) -> Optional[tuple]:
 BROWSER_UA = "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0"
 
 
+_public_hosts: dict = {}   # (host, port) -> when it was last found public
+
+
 def public_media_url(media: str) -> str:
     """Accept a player-observed media URL (HLS playlist or media file) on a public host.
 
@@ -126,9 +133,11 @@ def public_media_url(media: str) -> str:
         return ""
     if u.scheme not in ("http", "https") or not u.hostname:
         return ""
+    host = (u.hostname, port or (443 if u.scheme == "https" else 80))
+    if time.monotonic() - _public_hosts.get(host, -math.inf) < 60:
+        return media                    # asked with every poll: no lookup each time
     try:
-        infos = socket.getaddrinfo(u.hostname, port or (443 if u.scheme == "https" else 80),
-                                   proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(*host, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
         return ""
     for info_ in infos:
@@ -137,7 +146,10 @@ def public_media_url(media: str) -> str:
                 return ""
         except ValueError:
             return ""
-    return media if infos else ""
+    if not infos:
+        return ""
+    _public_hosts[host] = time.monotonic()
+    return media
 
 
 def page_referer(page: str) -> str:
@@ -284,7 +296,7 @@ def speech_regions(audio: np.ndarray, min_silence_ms: int = 500, pad_ms: int = 8
 # --------------------------------------------------------------------------- models
 
 class Engines:
-    """Groq recognition + translation, shared by all jobs (one worker uses them)."""
+    """Groq recognition + translation, shared by all jobs."""
 
     def __init__(self) -> None:
         self.groq = groq_client.GroqPool()
@@ -333,7 +345,17 @@ class Engines:
 
 # --------------------------------------------------------------------------- jobs
 
-@dataclass
+def merge_ranges(ranges: list) -> list:
+    merged: list = []
+    for a, b in sorted(ranges):
+        if merged and a <= merged[-1][1] + 0.05:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+@dataclass(eq=False)
 class Job:
     video_id: str                   # job key: YouTube id or "u_<hash>" for other sites
     status: str = "queued"          # queued | downloading | processing | ready | done | error | skipped
@@ -347,6 +369,9 @@ class Job:
     referer: str = ""               # Referer header for that stream (the page origin)
     player_duration: float = 0.0    # length the player shows for the video (0 = not known)
     wrong_media: str = ""           # stream URL found to be another clip; the script sends the next one
+    link_agent: str = ""            # User-Agent that goes with a YouTube link in stream_input
+    link_failures: int = 0          # YouTube links that failed in a row
+    use_file: bool = False          # no YouTube link works: download the file with the yt-dlp command
     audio: Optional[np.ndarray] = None
     audio_path: Optional[Path] = None   # window decode mode: downloaded file kept on disk
     seek_shift: Optional[int] = None    # samples a seeked decode is late vs. a decode from 0
@@ -355,6 +380,7 @@ class Job:
     window_audio: Optional[StreamAudioBuffer] = field(default=None, repr=False)
     cues: list = field(default_factory=list)       # [{"s","e","ja","ko"}], sorted by s
     covered: list = field(default_factory=list)    # merged [[a, b], ...] processed ranges
+    busy: list = field(default_factory=list)       # [[a, b], ...] being processed right now
     want_pos: float = 0.0
     playing: bool = True            # viewer's video is playing in a visible tab
     playback_anchor: Optional[float] = None
@@ -365,17 +391,11 @@ class Job:
     work_started_at: float = 0.0
     last_poll: float = field(default_factory=time.time)
     lock: threading.Lock = field(default_factory=threading.Lock)
+    audio_lock: threading.Lock = field(default_factory=threading.Lock)    # opening/reading stream audio
 
     # ---- coverage helpers
     def add_covered(self, a: float, b: float) -> None:
-        ranges = sorted(self.covered + [[a, b]])
-        merged: list = []
-        for r in ranges:
-            if merged and r[0] <= merged[-1][1] + 0.05:
-                merged[-1][1] = max(merged[-1][1], r[1])
-            else:
-                merged.append(list(r))
-        self.covered = merged
+        self.covered = merge_ranges(self.covered + [[a, b]])
 
     def ahead(self) -> float:
         """Seconds of finished subtitles ahead of the viewer."""
@@ -414,15 +434,15 @@ class Job:
         pos = max(0.0, min(self.want_pos - LOOKBEHIND_SEC, self.duration))
         block_start, block_end, next_end = self.block_bounds()
         anchor = pos if self.playback_anchor is None else max(block_start, self.playback_anchor)
+        ranges = merge_ranges(self.covered + self.busy)
         for candidate, limit in ((anchor, block_end), (block_end, next_end)):
-            for a, b in self.covered:
+            for a, b in ranges:
                 if a <= candidate < b:
                     candidate = b
             if candidate < limit - 0.05:
                 return candidate
         # Seeking forward past the finished part leaves a hole behind; seeking back a little
         # then lands in it. Fill holes between finished parts once the spare is ready.
-        ranges = sorted(self.covered)
         for (_a, b), (a2, _b2) in zip(ranges, ranges[1:]):
             if b < next_end and a2 > block_start and a2 - b > 0.05:
                 return max(b, block_start)
@@ -485,6 +505,7 @@ class StreamAudioBuffer:
         self.changed = threading.Condition()
         self.denied_at: Optional[int] = None
         self.interrupted = False
+        self.missing = 0            # runs in a row that got nothing but a segment that can't be had
         try:
             self._start(command)
         except BaseException:
@@ -492,6 +513,8 @@ class StreamAudioBuffer:
             raise
 
     def _start(self, command: list[str]) -> None:
+        self.started_at = self.size
+        self.broken = self.skipping = self.nothing_more = False
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         bufsize=0)
         self.finished = False
@@ -512,6 +535,14 @@ class StreamAudioBuffer:
                     if self.process.poll() is None:
                         self.process.kill()
                     break
+                if re.search(rb"HTTP error|I/O error|Input/output error|Connection|timed out", line, re.I):
+                    self.broken = True
+                if b"failed too many times, skipping" in line:
+                    # ffmpeg goes on with the next segment: everything after it would come too early.
+                    self.broken = self.skipping = True
+                    if self.process.poll() is None:
+                        self.process.kill()
+                    break
 
     def _receive(self) -> None:
         try:
@@ -528,6 +559,9 @@ class StreamAudioBuffer:
             self.process.wait()
             self.diagnostics.join()
             with self.changed:
+                gained = self.size > self.started_at
+                self.nothing_more = self.process.returncode == 0 and not self.broken and not gained
+                self.missing = self.missing + 1 if self.skipping and not gained else 0
                 self.finished = True
                 self.changed.notify_all()
 
@@ -535,7 +569,7 @@ class StreamAudioBuffer:
         first, last = (start - self.start) * 2, (end - self.start) * 2
         with self.changed:
             self.changed.wait_for(lambda: self.size >= last or self.finished or self.denied_at is not None,
-                                  timeout=1.0)
+                                  timeout=0.25)     # short: the viewer may jump meanwhile
             if self.denied_at is not None and last > self.denied_at:
                 raise StreamAccessError("영상 서버가 오디오 접근을 거부했습니다 (401/403).")
             available = self.size & ~1
@@ -544,15 +578,24 @@ class StreamAudioBuffer:
                     if time.monotonic() - self.last_progress >= STREAM_READ_TIMEOUT_SEC:
                         raise TimeoutError("스트림에서 40초 동안 새 오디오를 받지 못했습니다")
                     raise StreamAudioPending()
-                if not allow_short_tail or last - available > SAMPLE_RATE // 2 or available <= first:
+                # Sound often ends a little before its video. When more is missing, it is read
+                # again once; if nothing more comes, the rest of the video has no sound.
+                short_tail = allow_short_tail and last - available <= STREAM_TAIL_SEC * SAMPLE_RATE * 2
+                if not (short_tail or self.nothing_more):
                     raise RuntimeError("현재 구간 오디오를 끝까지 읽지 못했습니다")
             self.audio.seek(first)
-            return self.audio.read(min(last, available) - first)
+            return self.audio.read(max(0, min(last, available) - first))
 
     def stop(self) -> None:
         if self.process.poll() is None:
             self.process.kill()
         self.reader.join()
+
+    def add_silence(self, seconds: int) -> None:
+        with self.changed:
+            self.size &= ~1
+            self.audio.seek(self.size)
+            self.size += self.audio.write(bytes(seconds * SAMPLE_RATE * 2))
 
     def restart(self, command: list[str]) -> None:
         self.stop()
@@ -576,8 +619,12 @@ class StreamAudioBuffer:
 class JobManager:
     def __init__(self, engines: Engines) -> None:
         self.engines = engines
+        self.links = YouTubeLinks(CACHE_DIR / "youtube_visitor.txt")
+        self.use_links = False          # set once the worker has checked that they can be used here
         self.jobs: dict[str, Job] = {}
+        self.running: list = []         # jobs being worked on now (see _worker)
         self.lock = threading.Lock()
+        self.save_lock = threading.Lock()
         self.wake = threading.Event()
         self.ready = threading.Event()
         self.load_error: Optional[str] = None
@@ -639,12 +686,18 @@ class JobManager:
                     job.message = ""
                     job.stream_retry_at = 0.0
                     job.restart_stream = True
+                    job.link_failures, job.use_file = 0, False
                 job.viewer_off = False   # any poll means subtitles are on again
+                anchor = job.playback_anchor
                 job.update_playback(max(0.0, t), time.time())
                 job.playing = playing
                 if job.status == "ready" and job.next_start() is not None:
                     job.status = "queued"
+                arrived = (job.playback_anchor != anchor and job.status in ("queued", "processing")
+                           and (job.duration <= 0 or job.next_start() is not None))
         self.wake.set()
+        if arrived:                      # opened or jumped: sound to recognise comes any moment
+            self.engines.groq.connect_ahead()
         data = job.to_json()
         if job.wrong_media:
             data["wrong_media"] = job.wrong_media
@@ -696,17 +749,18 @@ class JobManager:
     def _save(self, job: Job) -> None:
         if self.jobs.get(job.video_id) is not job:
             return                          # replaced while its last window was being made
-        d = job.to_json()
-        d.pop("message", None)
-        d.pop("progress", None)
-        d["cue_timing_version"] = CUE_TIMING_VERSION
         tmp = self._cache_path(job.video_id).with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self._cache_path(job.video_id))
+        with self.save_lock:            # two windows may finish together: the later state must win
+            d = job.to_json()
+            d.pop("message", None)
+            d.pop("progress", None)
+            d["cue_timing_version"] = CUE_TIMING_VERSION
+            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._cache_path(job.video_id))
 
     # ---- worker
     def _pick_job(self) -> Optional[Job]:
-        """The job that needs subtitles soonest (only one is processed at a time).
+        """The job that needs subtitles soonest.
 
         A video that is playing in a visible tab beats paused or background tabs, which
         keep polling but don't need subtitles right now. Among those, the one with the
@@ -728,62 +782,105 @@ class JobManager:
 
             return min(active, key=priority)
 
+    def _left_waiting(self, job: Job) -> bool:
+        """True when nothing being made now is for the viewer's place in this video."""
+        with job.lock:
+            if job in self.running and not job.busy:
+                return False                # it is being opened
+            here = max(0.0, min(job.want_pos, job.duration - 0.1))
+            return ((job.duration <= 0 or job.next_start() is not None)
+                    and not any(a <= here + 0.01 < b for a, b in job.covered + job.busy))
+
     def _worker(self) -> None:
+        """Hand out the work one piece at a time: open a video, or make one window.
+
+        When the viewer jumps or opens another video, the window in progress is no longer what
+        they wait for, but its request has been sent: it finishes on its own while a second
+        piece starts at once for the new place. Never more than those two.
+        """
         try:
             self.engines.load()
         except Exception as e:
             self.load_error = f"서버를 준비하지 못했습니다: {e}"
             error(f"YouTubeSubs: {self.load_error}")
             return
+        self.use_links = self.links.prepare()
         self.ready.set()
         next_cleanup = 0.0
         while True:
+            self.wake.clear()
             now = time.monotonic()
             if now >= next_cleanup:
                 self._release_idle()
                 next_cleanup = now + 10
             job = self._pick_job()
-            if job is None:
+            if job is None or len(self.running) > 1 or (self.running and not self._left_waiting(job)):
                 self.wake.wait(timeout=1.0)
-                self.wake.clear()
                 continue
-            try:
-                if job.media_mode:
-                    if not job.stream_input:
-                        self._open_stream(job)
-                    self._step(job)
-                    continue
-                # Audio is needed only while there is unrecognised audio left.
-                has_audio = job.audio is not None or (
-                    job.audio_path is not None and job.audio_path.exists())
-                if job.duration <= 0 or (not has_audio and job.next_start() is not None):
-                    self._download(job)
-                    continue
+            with self.lock:
+                self.running.append(job)
+            threading.Thread(target=self._work, args=(job,), daemon=True, name="YouTubeSubs_Work").start()
+
+    def _work(self, job: Job) -> None:
+        link = "" if job.media_mode else job.stream_input
+        try:
+            self._advance(job)
+        except StreamAudioPending:
+            pass
+        except CloudUnavailable as e:
+            warning(f"YouTubeSubs: {job.video_id}: {e}. Retrying in 30s.")
+            with job.lock:
+                job.stream_retry_at = time.monotonic() + 30
+                job.work_range = None
+                job.message = "Groq를 쓸 수 없음 (한도 또는 인터넷). 30초 후 다시 시도…"
+        except StreamAccessError as e:
+            warning(f"YouTubeSubs: {job.video_id}: stream audio access denied")
+            if link:
+                self._drop_link(job, link, refused=True)
+                return
+            with job.lock:
+                job.status = "error"
+                job.message = str(e)
+        except StreamReadError as e:
+            warning(f"YouTubeSubs: {job.video_id}: {e}")
+            if link:
+                self._drop_link(job, link, refused=False)
+                return
+            with job.lock:
+                job.stream_retry_at = time.monotonic() + 10
+                job.message = "스트림 연결이 지연되어 다시 시도하는 중…"
+        except Exception as e:
+            error(f"YouTubeSubs: {job.video_id}: {e}")
+            with job.lock:
+                job.status = "error"
+                job.message = ("시간이 너무 오래 걸려 중단했습니다"
+                               if isinstance(e, subprocess.TimeoutExpired) else str(e))
+        finally:
+            with self.lock:
+                self.running.remove(job)
+            self.wake.set()
+
+    def _advance(self, job: Job) -> None:
+        """Do one piece of work for a job."""
+        if job.media_mode:
+            if not job.stream_input:
+                self._open_stream(job)
+            self._step(job)
+            return
+        # Audio is needed only while there is unrecognised audio left.
+        audio_needed = job.duration <= 0 or job.next_start() is not None
+        if self.use_links and not job.use_file and VIDEO_ID_RE.match(job.video_id):
+            if audio_needed and not job.stream_input:
+                self._open_link(job)
+            else:
                 self._step(job)
-            except StreamAudioPending:
-                continue
-            except CloudUnavailable as e:
-                warning(f"YouTubeSubs: {job.video_id}: {e}. Retrying in 30s.")
-                with job.lock:
-                    job.stream_retry_at = time.monotonic() + 30
-                    job.work_range = None
-                    job.message = "Groq를 쓸 수 없음 (한도 또는 인터넷). 30초 후 다시 시도…"
-            except StreamAccessError as e:
-                warning(f"YouTubeSubs: {job.video_id}: stream audio access denied")
-                with job.lock:
-                    job.status = "error"
-                    job.message = str(e)
-            except StreamReadError as e:
-                warning(f"YouTubeSubs: {job.video_id}: {e}. Retrying stream audio in 10s.")
-                with job.lock:
-                    job.stream_retry_at = time.monotonic() + 10
-                    job.message = "스트림 연결이 지연되어 다시 시도하는 중…"
-            except Exception as e:
-                error(f"YouTubeSubs: {job.video_id}: {e}")
-                with job.lock:
-                    job.status = "error"
-                    job.message = ("시간이 너무 오래 걸려 중단했습니다"
-                                   if isinstance(e, subprocess.TimeoutExpired) else str(e))
+            return
+        has_audio = job.audio is not None or (
+            job.audio_path is not None and job.audio_path.exists())
+        if audio_needed and (job.duration <= 0 or not has_audio):
+            self._download(job)
+        else:
+            self._step(job)
 
     def _release_idle(self) -> None:
         """Free decoded audio of videos nobody has watched for a while."""
@@ -834,7 +931,47 @@ class JobManager:
         last = [l for l in output.strip().splitlines() if l.strip()]
         return "음성 다운로드 실패: " + (last[-1][:160] if last else "?")
 
+    def _skip(self, job: Job) -> None:
+        with job.lock:
+            job.status = "skipped"
+            job.message = "일본어 영상이 아님"
+        info(f"YouTubeSubs: {job.video_id} is not in Japanese; skipped")
+
+    def _open_link(self, job: Job) -> None:
+        """Find the sound of a YouTube video, to be read from the viewer's position on."""
+        with job.lock:
+            job.status = "downloading"
+            job.message = "음성 받는 중..."
+        started = time.perf_counter()
+        try:
+            link = self.links.get(job.video_id, doubt=job.link_failures > 0)
+        except LinkError as e:
+            info(f"YouTubeSubs: {job.video_id} has no audio link ({str(e)[:150]})")
+            job.use_file = True
+            return
+        if link.language and not link.language.startswith("ja") and not job.any_language:
+            self._skip(job)
+            return
+        with job.lock:
+            job.duration = job.duration or link.duration
+            job.stream_input, job.link_agent = link.url, link.agent
+            job.status = "processing"
+            job.message = ""
+        info(f"YouTubeSubs: {job.video_id} audio link in {time.perf_counter() - started:.1f}s, "
+             f"{job.duration / 60:.1f} min")
+
+    def _drop_link(self, job: Job, link: str, refused: bool) -> None:
+        """Reading from a YouTube link failed: take a new one, after LINK_TRIES the whole file."""
+        with job.lock:
+            if job.stream_input != link:
+                return                      # replaced already
+            job.stream_input = ""
+            job.link_failures += 1
+            job.use_file = job.link_failures >= LINK_TRIES
+            job.stream_retry_at = time.monotonic() + (0 if refused else 2)
+
     def _download(self, job: Job) -> None:
+        """Download the whole audio file: pages other than YouTube, and YouTube without links."""
         with job.lock:
             job.status = "downloading"
             job.message = "음성 받는 중..."
@@ -846,12 +983,7 @@ class JobManager:
             old.unlink(missing_ok=True)
         source = job.source_url or f"https://www.youtube.com/watch?v={job.video_id}"
         cmd = [ytdlp, "--no-playlist", "--no-progress", "--http-chunk-size", "10M",
-               # Audio only when the site offers it, otherwise the smallest full file. Sorted by
-               # original language first, then small size: "worstaudio" picks a dubbed track
-               # (French, ...) on videos with several audio languages.
-               "-S", "lang,+size,+br,+res",
-               "-f", "bestaudio[acodec=opus]/bestaudio/best",
-               "--match-filter", "!is_live",
+               "-S", ",".join(FORMAT_SORT), "-f", FORMAT, "--match-filter", "!is_live",
                "-o", str(TMP_DIR / f"{job.video_id}.%(ext)s"),
                "--print", "after_move:filepath"]
         if not job.any_language:
@@ -866,10 +998,7 @@ class JobManager:
         lines = [l for l in r.stdout.splitlines() if l.strip()]
         path = Path(lines[-1].strip()) if lines else None
         if r.returncode == 101 and not job.any_language:
-            with job.lock:
-                job.status = "skipped"
-                job.message = "일본어 영상이 아님"
-            info(f"YouTubeSubs: {job.video_id} is not in Japanese; skipped")
+            self._skip(job)
             return
         if r.returncode == 0 and path is None:      # filtered out by !is_live, without an error
             raise RuntimeError("생방송은 지원하지 않습니다")
@@ -992,7 +1121,7 @@ class JobManager:
         return opts + ["-i", url]
 
     @staticmethod
-    def _master_variants(master_url: str, playlist: str) -> list[tuple[str, bool]]:
+    def _master_variants(master_url: str, playlist: str) -> list[str]:
         base = urlparse(master_url)
         variants = []
         attributes = ""
@@ -1004,7 +1133,6 @@ class JobManager:
                 url = urljoin(master_url, line)
                 target = urlparse(url)
                 bandwidth = re.search(r"(?:^|,)BANDWIDTH=(\d+)(?:,|$)", attributes)
-                codecs = re.search(r'(?:^|,)CODECS="([^"]+)"', attributes)
                 audio_group = re.search(r'(?:^|,)AUDIO="[^"]+"', attributes)
                 attributes = ""
                 # A variant whose audio lives in a separate rendition (AUDIO group) has
@@ -1012,10 +1140,8 @@ class JobManager:
                 if (bandwidth and not audio_group and target.scheme in ("http", "https")
                         and target.path.lower().endswith(".m3u8")
                         and (target.netloc == base.netloc or public_media_url(url))):
-                    has_aac = bool(codecs and any(
-                        c.strip().startswith("mp4a.") for c in codecs[1].split(",")))
-                    variants.append((int(bandwidth[1]), url, has_aac))
-        return [(url, has_aac) for _, url, has_aac in sorted(variants)]
+                    variants.append((int(bandwidth[1]), url))
+        return [url for _, url in sorted(variants)]
 
     def _playlist_text(self, url: str, referer: str) -> str:
         if not self._is_hls(url):
@@ -1046,15 +1172,17 @@ class JobManager:
         except (ValueError, OverflowError):
             return 0.0
 
-    def _stream_candidates(self, master_url: str, referer: str) -> dict[str, bool]:
-        """Inputs to try, cheapest first: low-bandwidth variants, then the URL itself."""
+    def _stream_candidates(self, master_url: str, referer: str) -> dict[str, Optional[str]]:
+        """Inputs to try, cheapest first: low-bandwidth variants, then the URL itself.
+        With the text of the playlist where it has been read (None: not yet)."""
         if not self._is_hls(master_url):
-            return {master_url: False}   # a plain media file (mp4, webm, ...)
-        candidates = dict(self._master_variants(master_url, self._playlist_text(master_url, referer)))
+            return {master_url: ""}      # a plain media file (mp4, webm, ...)
+        master = self._playlist_text(master_url, referer)
+        candidates = dict.fromkeys(self._master_variants(master_url, master))
         variant = LOW_VARIANTS.get((urlparse(master_url).hostname or "").removeprefix("www."))
         if variant:
-            candidates.setdefault(urljoin(master_url, variant), False)
-        candidates.setdefault(master_url, False)
+            candidates.setdefault(urljoin(master_url, variant))
+        candidates.setdefault(master_url, master)
         return candidates
 
     def _open_stream(self, job: Job) -> None:
@@ -1066,10 +1194,12 @@ class JobManager:
         referer = job.referer
         source = job.source_url
         short = False
-        for url, has_aac in self._stream_candidates(job.source_url, referer).items():
+        for url, playlist in self._stream_candidates(job.source_url, referer).items():
             # A complete media playlist already provides duration. Probing its media
             # would download initial segments again before the decoder can start.
-            duration = self._playlist_duration(self._playlist_text(url, referer)) if has_aac else 0.0
+            if playlist is None:
+                playlist = self._playlist_text(url, referer)
+            duration = self._playlist_duration(playlist)
             method = "playlist"
             if not duration:
                 if not probe:
@@ -1131,8 +1261,9 @@ class JobManager:
             return primary
         if seek and seek.start <= first < last <= seek.end:
             return seek
-        if first / SAMPLE_RATE >= downloaded + STREAM_SEEK_GAP_SEC:
-            # Keep the main sequential download, but jump ahead for an uncached seek.
+        if not job.media_mode or first / SAMPLE_RATE >= downloaded + STREAM_SEEK_GAP_SEC:
+            # Keep the main sequential download, but jump ahead for an uncached seek. YouTube
+            # links open quickly anywhere: always read just to the end of the block.
             # A known access denial remains an error until the user chooses Retry.
             if not restart and any(buffer and buffer.denied_at is not None for buffer in (primary, seek)):
                 raise StreamAccessError("영상 서버가 오디오 접근을 거부했습니다 (401/403).")
@@ -1141,13 +1272,13 @@ class JobManager:
                 job.seek_audio = None
             block_samples = BLOCK_SEC * SAMPLE_RATE
             limit = min(duration, max(last, (first // block_samples + 1) * block_samples))
-            seek = StreamAudioBuffer(self._stream_command(job.stream_input, first, limit, job.referer),
+            seek = StreamAudioBuffer(self._stream_command(job, first, limit),
                                      job.stream_input, first, limit)
             job.seek_audio = seek
             info(f"YouTubeSubs: {job.video_id} started seek audio at {first / SAMPLE_RATE:.2f}s")
             return seek
         if primary is None:
-            primary = StreamAudioBuffer(self._stream_command(job.stream_input, 0, duration, job.referer),
+            primary = StreamAudioBuffer(self._stream_command(job, 0, duration),
                                         job.stream_input, 0, duration)
             job.stream_audio = primary
             info(f"YouTubeSubs: {job.video_id} started whole-stream audio ({job.duration:.1f}s)")
@@ -1160,16 +1291,19 @@ class JobManager:
             restart = job.restart_stream
             job.restart_stream = False
             job.status = "processing"
-            job.message = "스트림 오디오 받는 중…"
+            job.message = "스트림 오디오 받는 중…" if job.media_mode else "음성 받는 중..."
         buffer = self._stream_buffer(job, first, last, duration, restart)
         with job.lock:
             job.window_audio = buffer
-            job.message = ("재생 위치 오디오 받는 중…" if buffer.start
-                           else "전체 스트림 오디오 받는 중…")
+            if job.media_mode:
+                job.message = ("재생 위치 오디오 받는 중…" if buffer.start
+                               else "전체 스트림 오디오 받는 중…")
         should_resume = buffer.interrupted or (restart and buffer.denied_at is not None)
         if should_resume and buffer.received_through() < end:
+            if buffer.missing >= 3:         # this part of the stream is gone for good
+                buffer.add_silence(10)
             offset = int(round(buffer.received_through() * SAMPLE_RATE))
-            buffer.restart(self._stream_command(job.stream_input, offset, buffer.end, job.referer))
+            buffer.restart(self._stream_command(job, offset, buffer.end))
             info(f"YouTubeSubs: {job.video_id} resumed stream audio at {offset / SAMPLE_RATE:.2f}s")
         try:
             pcm = buffer.read(first, last, allow_short_tail=last >= duration - SAMPLE_RATE // 20)
@@ -1190,10 +1324,12 @@ class JobManager:
             raise RuntimeError("ffmpeg를 찾을 수 없습니다")
         return ffmpeg
 
-    def _stream_command(self, url: str, start: int, end: int, referer: str = "") -> list[str]:
+    def _stream_command(self, job: Job, start: int, end: int) -> list[str]:
         seek = ["-ss", str(start / SAMPLE_RATE)] if start else []
-        return [self._ffmpeg_executable(), "-nostdin", "-loglevel", "warning", *seek,
-                *self._media_input(url, referer),
+        source = (self._media_input(job.stream_input, job.referer) if job.media_mode else
+                  ["-rw_timeout", "8000000", "-user_agent", job.link_agent, *FFMPEG_PIECES,
+                   "-i", job.stream_input])
+        return [self._ffmpeg_executable(), "-nostdin", "-loglevel", "warning", *seek, *source,
                 "-t", str((end - start) / SAMPLE_RATE), "-map", "0:a:0",
                 "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"]
 
@@ -1262,17 +1398,26 @@ class JobManager:
         return True
 
     def _process_window(self, job: Job, start: float) -> None:
-        anchor = job.playback_anchor
         # Short only where the viewer is waiting, not when filling a hole further back.
-        first_window = anchor is None or abs(start - anchor) <= 0.05
-        window = 12.0 if job.stream_input and first_window else WINDOW_SEC
-        end = min(start + window, job.duration)
+        first_window = (job.playback_anchor is None
+                        or abs(start - max(job.playback_anchor, job.block_bounds()[0])) <= 0.05)
+        end = min(start + (FIRST_WINDOW_SEC if first_window else WINDOW_SEC), job.duration)
         block_end = (int(start // BLOCK_SEC) + 1) * BLOCK_SEC
         end = min(end, block_end)
-        # Don't re-process audio that a previous run already covered.
-        for a, _b in job.covered:
-            if start < a < end:
-                end = a
+        with job.lock:
+            # Don't re-process audio that is covered already, or being processed right now.
+            for a, _b in job.covered + job.busy:
+                if start < a < end:
+                    end = a
+            mine = [start, end]
+            job.busy = job.busy + [mine]
+        try:
+            self._make_window(job, start, end)
+        finally:
+            with job.lock:
+                job.busy = [r for r in job.busy if r is not mine]
+
+    def _make_window(self, job: Job, start: float, end: float) -> None:
         is_last = end >= job.duration - 0.05
         work_range = (round(start, 2), round(end, 2))
         with job.lock:
@@ -1285,7 +1430,9 @@ class JobManager:
             job.message = "일본어 인식 및 한국어 번역 중…"
         a_i, b_i = int(start * SAMPLE_RATE), int(end * SAMPLE_RATE)
         if job.stream_input:
-            audio = self._read_stream_window(job, start, end)
+            with job.audio_lock:
+                audio = self._read_stream_window(job, start, end)
+            job.link_failures = 0
         elif job.audio is None and job.audio_path is not None:
             audio = self._decode_file_window(job, start, end)
         else:
@@ -1349,9 +1496,10 @@ class JobManager:
                 [c for c in job.cues if not (start - 0.01 <= c["s"] < cut)] + new_cues,
                 key=lambda c: c["s"])
             job.add_covered(start, cut)
-            job.message = ""
-            job.work_range = None
-            job.window_audio = None
+            if job.work_range == work_range:    # otherwise the viewer's new place is being made
+                job.message = ""
+                job.work_range = None
+                job.window_audio = None
         self._save(job)
         span = cut - start
         info(f"YouTubeSubs: {job.video_id} {start:7.1f}-{cut:7.1f}s: {len(new_cues)} cues"
@@ -1567,6 +1715,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "ready": self.manager.ready.is_set(),
                              "error": self.manager.load_error,
                              "cloud": engines.cloud, "groq": engines.groq.status(),
+                             "youtube_links": self.manager.use_links,
                              "glossary": groq_client.GLOSSARY_MODE,
                              "last_asr": engines.last_asr, "last_mt": engines.last_mt})
             return

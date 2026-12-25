@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.6.2
+// @version      3.7.0
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -229,7 +229,7 @@
     ev.stopPropagation();
     ev.preventDefault();
     if (status.status === "error" || status.status === "skipped") {
-      retryNext = true; lastPoll = -Infinity; badgeText("다시 시도 중…"); return;
+      retryNext = true; askNow(); badgeText("다시 시도 중…"); return;
     }
     switchMode();
   }, true);
@@ -250,7 +250,7 @@
     store.set("enabled", enabled);
     paintToggle();
     if (enabled) {
-      lastPoll = -Infinity;   // fetch subtitles right away
+      askNow();               // fetch subtitles right away
       // Off and on again on a video skipped for its language: make subtitles anyway.
       if (status.status === "skipped" && pageKeyUrl() === currentKey) retryNext = true;
       badgeText("자막 켬", 1500);
@@ -429,6 +429,7 @@
   let cueWindow = null;   // [lo, hi] the server sent
   let currentKey = null;
   let retryNext = false;
+  const hasSubs = (t) => (status.covered || []).some(([a, b]) => a <= t + 0.5 && t < b);
 
   function cueAt(t) {
     let lo = 0, hi = cues.length - 1, found = -1;
@@ -499,13 +500,11 @@
     if (c && (c.ko || c.ja)) shownSubs = true;
     const now = performance.now();
     if (badgeHideAt && now < badgeHideAt) return;
-    const t = video.currentTime;
-    const ready = (status.covered || []).some(([a, b]) => a <= t + 0.5 && t < b);
     if (status.status === "error") {
       badgeText((status.message || "오류") + " (탭하면 다시 시도)");
     } else if (status.status === "offline") {
       badgeText("자막 서버에 연결할 수 없음 (Termux에서 aria 실행)");
-    } else if (!ready && !shownSubs && status.status !== "done" && status.status !== "skipped") {
+    } else if (!hasSubs(video.currentTime) && !shownSubs && status.status !== "done" && status.status !== "skipped") {
       const p = status.progress || {};
       let msg = status.message || "자막 준비 중…";
       if (p.working && p.audio_received != null) msg += ` (${Math.round(p.audio_received)}s)`;
@@ -518,8 +517,12 @@
   // ------------------------------------------------------------------ polling
   let polling = false;
   let lastPoll = -Infinity;   // -Infinity: ask at the next tick, whatever the interval
+  let waitSince = 0;          // when the viewer came to this place in the video
+  let seekingAt = 0;
+  function askNow() { lastPoll = -Infinity; waitSince = performance.now(); }
 
   let videoSeenAt = 0;
+  let previousSrc = "";       // source of the video that was playing before this one
 
   async function poll() {
     const video = findVideo();
@@ -528,7 +531,8 @@
     if (key !== currentKey) {
       const firstPage = currentKey === null;
       currentKey = key; cues = []; cueWindow = null; status = { status: "idle" }; shownSubs = false;
-      videoSeenAt = performance.now();
+      videoSeenAt = waitSince = performance.now();
+      previousSrc = playingSrc;
       wrongMedia.clear();
       // A new video in a single-page site: forget the previous video's streams (loaded before
       // the address changed, or well before this source when that came first). The first page
@@ -542,7 +546,9 @@
     const sure = media && (media === srcOf(video) || HLS_RE.test(media));
     if (!isYouTube && !sure && performance.now() - videoSeenAt < 5000) return;
     const playing = !video.paused && document.visibilityState === "visible";
-    const t = video.currentTime || 0;
+    // YouTube changes its address first: the position is still one in the previous video.
+    const notYet = isYouTube && previousSrc && srcOf(video) === previousSrc && performance.now() - videoSeenAt < 3000;
+    const t = notYet ? 0 : video.currentTime || 0;
     const q = new URLSearchParams({ url: key, t: t.toFixed(2), playing: playing ? "1" : "0", win: "1" });
     if (media) q.set("media", media);
     if (media && isFinite(video.duration)) q.set("dur", video.duration.toFixed(1));
@@ -557,7 +563,7 @@
       if (d.error) { status = { status: "error", message: d.error }; return; }
       if (d.wrong_media && !wrongMedia.has(d.wrong_media)) {
         wrongMedia.add(d.wrong_media);
-        if (mediaUrl(video)) { lastPoll = -Infinity; return; }    // offer the next stream at once
+        if (mediaUrl(video)) { askNow(); return; }    // offer the next stream at once
       }
       if (d.status === "skipped" && status.status !== "skipped")
         badgeText("일본어 영상이 아님 (그래도 만들려면 자막 버튼을 껐다 켜기)", 4000);
@@ -574,9 +580,13 @@
     if (polling || !enabled) return;   // off: no requests, so no quota is used
     const video = findVideo();
     const now = performance.now();
+    if (video && video.seeking && now - seekingAt < 300) return;   // dragged along the seek bar: wait until it stays
     const active = video && !video.paused && document.visibilityState === "visible";
-    // 1 s while playing (the server follows the viewer's position), 5 s otherwise.
-    const interval = status.status === "disabled" || status.status === "skipped" ? 60000
+    // Every tick while subtitles are being made for the viewer's place, so they show at once;
+    // otherwise 1 s while playing (the server follows the viewer's position), 5 s when not.
+    const waiting = video && now - waitSince < 20000 && !hasSubs(video.currentTime)
+      && ["idle", "queued", "downloading", "processing"].includes(status.status);
+    const interval = waiting ? 0 : status.status === "disabled" || status.status === "skipped" ? 60000
       : status.status === "offline" ? 4000 : (active ? 1000 : 5000);
     const done = status.status === "done" && cueWindow && video &&
       video.currentTime > cueWindow[0] + 5 && video.currentTime < cueWindow[1] - 60;
@@ -588,8 +598,9 @@
   }
 
   // Seeking should be answered immediately, not on the next interval.
-  document.addEventListener("seeked", () => { lastPoll = -Infinity; }, true);
-  document.addEventListener("play", () => { lastPoll = -Infinity; }, true);
+  document.addEventListener("seeking", () => { seekingAt = waitSince = performance.now(); }, true);
+  document.addEventListener("seeked", askNow, true);
+  document.addEventListener("play", askNow, true);
 
   setInterval(tick, 250);
   (function loop() { try { render(); } catch (e) { /* keep running */ } requestAnimationFrame(loop); })();

@@ -10,14 +10,16 @@ the time Groq names and the next key is used. GroqBusy is raised when no key can
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 import urllib.error
-import urllib.request
 import uuid
 import wave
 from pathlib import Path
@@ -28,12 +30,13 @@ import numpy as np
 from ..logger import info, warning, debug
 
 KEY_FILE = Path.home() / ".config" / "realtime-subtitles" / "groq_key.txt"
-API = "https://api.groq.com/openai/v1"
+API_HOST, API_PATH = "api.groq.com", "/openai/v1"
 ASR_MODEL = "whisper-large-v3"
 # Translation models in order of use. Each model is tried on every key (key 1, 2, 3, starting
 # from the key that last worked) before the next model is used; each has its own quota.
 MT_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
 SHORT_WAIT_SEC = 8.0      # wait this long at most for a per-minute limit to reset
+IDLE_KEEP_SEC = 50.0      # a connection unused for longer may be dead already: open a new one
 # Optional glossary in the translation instructions: entries ([japanese forms], "korean hint")
 # from ARIA_GLOSSARY_FILE (JSON) or ~/.config/realtime-subtitles/glossary.json, or set by a plugin
 # (GLOSSARY_ENTRIES). ARIA_GLOSSARY: "match" (only entries whose Japanese form occurs in the lines
@@ -79,6 +82,9 @@ class GroqPool:
         self.current: dict[str, int] = {}                     # model -> key index last used
         self.last_model = ""
         self.last_usage: dict = {}                             # token usage of the last translation
+        self.tls = ssl.create_default_context()
+        self.idle: list = []                                   # open connections: [(connection, last used)]
+        self.connecting = False
         self.lock = threading.Lock()
         self.reload()
 
@@ -118,12 +124,76 @@ class GroqPool:
             return [(first + i) % n for i in range(n)]
 
     # ---- transport
+    # Connections stay open between requests: a new one costs about 0.15 s on a phone, twice
+    # per window. time.time(), not monotonic(): that one stands still while the phone sleeps.
+    def _connect(self, timeout: float) -> http.client.HTTPSConnection:
+        conn = http.client.HTTPSConnection(API_HOST, timeout=timeout, context=self.tls)
+        conn.connect()
+        try:        # Wi-Fi to mobile data: notice the dead connection in seconds, not minutes
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 10000)
+        except (AttributeError, OSError):
+            pass
+        return conn
+
+    def _take_idle(self, timeout: float) -> Optional[http.client.HTTPSConnection]:
+        with self.lock:
+            while self.idle:
+                conn, used = self.idle.pop()
+                if abs(time.time() - used) < IDLE_KEEP_SEC:
+                    conn.sock.settimeout(timeout)
+                    return conn
+                conn.close()
+        return None
+
+    def _keep(self, conn: http.client.HTTPSConnection) -> None:
+        with self.lock:
+            self.idle.append((conn, time.time()))
+            while len(self.idle) > 3:
+                self.idle.pop(0)[0].close()
+
+    def connect_ahead(self) -> None:
+        """Connect in the background, so the next request can be sent without waiting for it."""
+        with self.lock:
+            if not self.keys or self.connecting or any(
+                    abs(time.time() - used) < IDLE_KEEP_SEC / 2 for _, used in self.idle):
+                return
+            self.connecting = True
+
+        def connect():
+            try:
+                self._keep(self._connect(10.0))
+            except OSError:
+                pass            # the request itself will report it
+            finally:
+                self.connecting = False
+
+        threading.Thread(target=connect, daemon=True, name="Groq_connect").start()
+
     def _request(self, key: str, path: str, body: bytes, content_type: str, timeout: float):
-        req = urllib.request.Request(API + path, data=body, method="POST", headers={
-            "Authorization": "Bearer " + key, "Content-Type": content_type,
-            "User-Agent": "aria-subtitles/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r)
+        headers = {"Authorization": "Bearer " + key, "Content-Type": content_type,
+                   "User-Agent": "aria-subtitles/1.0"}
+        while True:
+            conn = self._take_idle(timeout)
+            reused = conn is not None
+            try:
+                conn = conn or self._connect(timeout)
+                conn.request("POST", API_PATH + path, body=body, headers=headers)
+                r = conn.getresponse()
+                data = r.read()
+            except (OSError, http.client.HTTPException) as e:
+                if conn is not None:
+                    conn.close()
+                no_answer = isinstance(e, TimeoutError) and e.errno is None    # Groq is slow, not gone
+                if reused and not no_answer:
+                    continue            # it was closed while unused: send again on another one
+                raise
+            if r.will_close:
+                conn.close()
+            else:
+                self._keep(conn)
+            if r.status >= 300:
+                raise urllib.error.HTTPError(path, r.status, r.reason, r.headers, io.BytesIO(data))
+            return json.loads(data)
 
     def call(self, model: str, path: str, body: bytes, content_type: str, timeout: float = 30.0,
              wait: bool = True) -> dict:
@@ -173,7 +243,7 @@ class GroqPool:
                     if e.code >= 500:                   # outage on Groq's side: works again later
                         raise GroqBusy(f"Groq HTTP {e.code}") from e
                     raise GroqUnavailable(f"Groq HTTP {e.code}") from e
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                except (OSError, http.client.HTTPException, ValueError) as e:
                     raise GroqBusy(f"Groq 연결 실패: {e}") from e
             # Every key is resting: a per-minute limit resets in seconds, so wait once.
             if wait and attempt == 0 and soonest is not None and soonest - time.time() <= SHORT_WAIT_SEC:
