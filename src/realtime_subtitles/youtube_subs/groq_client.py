@@ -4,8 +4,8 @@ Japanese -> Korean subtitle translation (LLM).
 
 Keys are read from ~/.config/realtime-subtitles/groq_key.txt, one per line (blank lines and
 lines starting with # are ignored). When a key hits a rate limit (HTTP 429) it rests until
-the time Groq names and the next key is used. GroqUnavailable is raised when no key can
-answer; callers retry later.
+the time Groq names and the next key is used. GroqBusy is raised when no key can answer now
+(callers retry later), GroqUnavailable when Groq refuses the request itself.
 """
 
 from __future__ import annotations
@@ -48,11 +48,17 @@ SAMPLE_RATE = 16000
 
 
 class GroqUnavailable(RuntimeError):
-    """No key could give a usable answer now: retry later."""
+    """Groq refused the request or gave nothing usable: sending it again costs quota for nothing."""
 
 
 class GroqBusy(GroqUnavailable):
-    """Every key is rate-limited, or the network is down: the same request works later."""
+    """Limits, network or a Groq outage: the same request works later.
+
+    wait_sec: seconds until the first key is usable again (0 = not a limit)."""
+
+    def __init__(self, message: str, wait_sec: float = 0.0) -> None:
+        super().__init__(message)
+        self.wait_sec = wait_sec
 
 
 def _reset_seconds(value: str) -> float:
@@ -121,7 +127,8 @@ class GroqPool:
 
     def call(self, model: str, path: str, body: bytes, content_type: str, timeout: float = 30.0,
              wait: bool = True) -> dict:
-        """POST to Groq with key rotation. Raises GroqUnavailable when no key can answer.
+        """POST to Groq with key rotation. Raises GroqBusy when no key can answer now,
+        GroqUnavailable when the request itself is refused.
 
         wait: when every key is resting on a per-minute limit that resets within a few
         seconds, wait for it (False: give up at once so the caller can use another model).
@@ -163,6 +170,8 @@ class GroqPool:
                     if e.code == 400:
                         raise GroqUnavailable(f"Groq 요청 오류 400: {detail[:150]}") from e
                     warning(f"Groq: HTTP {e.code} on {model}: {detail[:120]}")
+                    if e.code >= 500:                   # outage on Groq's side: works again later
+                        raise GroqBusy(f"Groq HTTP {e.code}") from e
                     raise GroqUnavailable(f"Groq HTTP {e.code}") from e
                 except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
                     raise GroqBusy(f"Groq 연결 실패: {e}") from e
@@ -171,7 +180,8 @@ class GroqPool:
                 time.sleep(max(0.0, soonest - time.time()) + 0.2)
                 continue
             break
-        raise GroqBusy("모든 Groq 키가 한도에 도달했습니다")
+        raise GroqBusy("모든 Groq 키가 한도에 도달했습니다",
+                       max(1.0, soonest - time.time()) if soonest is not None else 0.0)
 
     # ---- speech recognition
     def transcribe(self, audio: np.ndarray, words: bool = False) -> list:
@@ -227,13 +237,14 @@ class GroqPool:
         """Translate subtitle lines together (with earlier lines as context).
 
         Returns one Korean line per input; None where a model gave nothing usable.
-        Raises GroqUnavailable when no model/key can answer at all.
+        Raises GroqBusy when every model is limited or unreachable, GroqUnavailable when a
+        model did answer but refused or gave nothing usable (asking again rarely helps).
         """
         numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(lines))
         ctx = "\n".join(f"- {ja} => {ko}" for ja, ko in context if ja and ko)
         user = (("이전 자막 (참고용, 번역하지 말 것):\n" + ctx + "\n\n") if ctx else "") + \
                "번역할 자막:\n" + numbered
-        last_error = None
+        busy = refused = None
         system = MT_SYSTEM + glossary_text(lines, GLOSSARY_MODE) + "".join(f(lines) for f in PROMPT_EXTRAS)
         for n, model in enumerate(MT_MODELS):
             body = {"model": model, "temperature": 0.2, "max_tokens": 1500,
@@ -247,8 +258,11 @@ class GroqPool:
                 # to the next model at once (all keys of this model are busy).
                 data = self.call(model, "/chat/completions", json.dumps(body).encode(), "application/json",
                                  wait=(n == len(MT_MODELS) - 1))
+            except GroqBusy as e:
+                busy = e
+                continue
             except GroqUnavailable as e:
-                last_error = e
+                refused = e
                 continue
             try:
                 content = data["choices"][0]["message"]["content"] or ""
@@ -259,14 +273,14 @@ class GroqPool:
                     out.append(v.strip() if isinstance(v, str) and v.strip() else None)
             except (KeyError, IndexError, ValueError, AttributeError) as e:
                 debug(f"Groq: unusable translation from {model}: {e}")
-                last_error = GroqUnavailable(f"{model} 응답 형식 오류")
+                refused = GroqUnavailable(f"{model} 응답 형식 오류")
                 continue
             if any(out):
                 self.last_model = model
                 self.last_usage = data.get("usage") or {}
                 return out
-            last_error = GroqUnavailable(f"{model} 빈 번역")
-        raise last_error or GroqUnavailable("번역 실패")
+            refused = GroqUnavailable(f"{model} 빈 번역")
+        raise refused or busy or GroqUnavailable("번역 실패")
 
 
 def _glossary() -> list:

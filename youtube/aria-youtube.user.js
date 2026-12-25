@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ARIA 영상 자막
 // @namespace    aria-subtitles
-// @version      3.5.9
+// @version      3.6.0
 // @description  재생 중인 영상의 음성을 자막 서버가 일본어 인식·한국어 번역하고, 재생 위치에 맞춰 영상 위에 표시합니다.
 // @match        https://m.youtube.com/*
 // @match        https://www.youtube.com/*
@@ -191,6 +191,8 @@
     "font:700 11px/1.15 sans-serif;color:#fff;pointer-events:auto;cursor:pointer;user-select:none;",
     "-webkit-tap-highlight-color:transparent;opacity:.6;border:2px solid rgba(255,255,255,.7);",
   ].join("");
+  // Drawn on every frame: write to the page only when the text changes.
+  function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
   function paintToggle() {
     toggle.textContent = "";
     toggle.append("자막", document.createElement("br"), enabled ? "ON" : "OFF");
@@ -206,7 +208,9 @@
   badge.addEventListener("click", (ev) => {
     ev.stopPropagation();
     ev.preventDefault();
-    if (status.status === "error") { retryNext = true; badgeText("다시 시도 중…"); return; }
+    if (status.status === "error" || status.status === "skipped") {
+      retryNext = true; lastPoll = -Infinity; badgeText("다시 시도 중…"); return;
+    }
     switchMode();
   }, true);
   function switchMode() {
@@ -226,7 +230,9 @@
     store.set("enabled", enabled);
     paintToggle();
     if (enabled) {
-      lastPoll = 0;   // fetch subtitles right away
+      lastPoll = -Infinity;   // fetch subtitles right away
+      // Off and on again on a video skipped for its language: make subtitles anyway.
+      if (status.status === "skipped" && pageKeyUrl() === currentKey) retryNext = true;
       badgeText("자막 켬", 1500);
     } else {
       stopServerWork();
@@ -387,7 +393,7 @@
   }
 
   function badgeText(text, holdMs) {
-    badge.textContent = "ARIA · " + text;
+    setText(badge, "ARIA · " + text);
     badge.style.display = "block";
     badgeHideAt = holdMs ? performance.now() + holdMs : 0;
   }
@@ -460,8 +466,8 @@
 
     const c = adPlaying() ? null : cueAt(video.currentTime);
     if (c && (c.ko || c.ja)) {
-      ko.textContent = c.ko || c.ja;
-      ja.textContent = mode === 1 && c.ko ? c.ja : "";
+      setText(ko, c.ko || c.ja);
+      setText(ja, mode === 1 && c.ko ? c.ja : "");
       ja.style.display = ja.textContent ? "block" : "none";
       line.style.display = "block";
     } else {
@@ -479,7 +485,7 @@
       badgeText((status.message || "오류") + " (탭하면 다시 시도)");
     } else if (status.status === "offline") {
       badgeText("자막 서버에 연결할 수 없음 (Termux에서 aria 실행)");
-    } else if (!ready && !shownSubs && status.status !== "done") {
+    } else if (!ready && !shownSubs && status.status !== "done" && status.status !== "skipped") {
       const p = status.progress || {};
       let msg = status.message || "자막 준비 중…";
       if (p.working && p.audio_received != null) msg += ` (${Math.round(p.audio_received)}s)`;
@@ -491,7 +497,7 @@
 
   // ------------------------------------------------------------------ polling
   let polling = false;
-  let lastPoll = 0;
+  let lastPoll = -Infinity;   // -Infinity: ask at the next tick, whatever the interval
 
   let videoSeenAt = 0;
 
@@ -524,6 +530,8 @@
       if (key !== currentKey) return;
       if (d.error === "forbidden") { status = { status: "error", message: d.message }; return; }
       if (d.error) { status = { status: "error", message: d.error }; return; }
+      if (d.status === "skipped" && status.status !== "skipped")
+        badgeText("일본어 영상이 아님 (그래도 만들려면 자막 버튼을 껐다 켜기)", 4000);
       status = d;
       cues = (d.cues || []).slice().sort((a, b) => a.s - b.s);
       cueWindow = d.window || null;
@@ -538,7 +546,7 @@
     const now = performance.now();
     const active = video && !video.paused && document.visibilityState === "visible";
     // 1 s while playing (the server follows the viewer's position), 5 s otherwise.
-    const interval = status.status === "disabled" ? 60000
+    const interval = status.status === "disabled" || status.status === "skipped" ? 60000
       : status.status === "offline" ? 4000 : (active ? 1000 : 5000);
     const done = status.status === "done" && cueWindow && video &&
       video.currentTime > cueWindow[0] + 5 && video.currentTime < cueWindow[1] - 60;
@@ -550,8 +558,8 @@
   }
 
   // Seeking should be answered immediately, not on the next interval.
-  document.addEventListener("seeked", () => { lastPoll = 0; }, true);
-  document.addEventListener("play", () => { lastPoll = 0; }, true);
+  document.addEventListener("seeked", () => { lastPoll = -Infinity; }, true);
+  document.addEventListener("play", () => { lastPoll = -Infinity; }, true);
 
   setInterval(tick, 250);
   (function loop() { try { render(); } catch (e) { /* keep running */ } requestAnimationFrame(loop); })();

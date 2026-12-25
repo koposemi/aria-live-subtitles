@@ -35,7 +35,8 @@ import numpy as np
 
 from ..logger import info, warning, error
 from . import groq_client
-from .groq_client import GroqUnavailable
+from .groq_client import GroqBusy, GroqUnavailable
+from .hooks import SUBS_HOOKS, ROUTES, CLEANUP_HOOKS, SOUND_WORDS, LOW_VARIANTS  # shared with plugins
 
 # Wi-Fi mode (ARIA_LAN=1): listen on the local network so other devices on the same
 # Wi-Fi can connect. Requests from other devices must carry the access token (?k=...).
@@ -65,6 +66,7 @@ MERGE_GAP_SEC = 0.6        # pieces closer than this may belong to one sentence
 RETRY_AHEAD_SEC = 45.0     # retry lines left in Japanese once this much is ready ahead
 JA_RETRY_BATCH = 20        # lines left in Japanese (Groq failed) translated again per try
 JA_RETRY_SEC = 60.0        # wait between tries while Groq keeps failing
+JA_TRIES = 3               # a line the models answered without translating stays Japanese after this
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 CACHE_DIR = Path(os.environ["ARIA_CACHE_DIR"]) if os.environ.get("ARIA_CACHE_DIR") \
@@ -72,6 +74,7 @@ CACHE_DIR = Path(os.environ["ARIA_CACHE_DIR"]) if os.environ.get("ARIA_CACHE_DIR
 TMP_DIR = CACHE_DIR / "tmp"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+YOUTUBE_ORIGINS = ("https://www.youtube.com", "https://m.youtube.com")
 USERSCRIPT_PATH = PROJECT_ROOT / "youtube" / "aria-youtube.user.js"
 # ARIA_EXTRA_MATCH="https://site.example/* https://other.example/*": extra sites the served
 # userscript runs on (added as @match lines), without editing the script file.
@@ -103,9 +106,6 @@ def resolve_source(page_url: str) -> Optional[tuple]:
     return "u_" + hashlib.sha1(clean.encode("utf-8")).hexdigest()[:20], clean
 
 
-# Streams some players expose only as "<base>/playlist.m3u8" also offer a 480p variant
-# at a fixed path; tried as an extra candidate for that CDN.
-FIXED_VARIANT_HOST = "surrit.com"
 # ffmpeg's default User-Agent ("Lavf/...") is refused by many video CDNs.
 BROWSER_UA = "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0"
 
@@ -151,41 +151,35 @@ def page_referer(page: str) -> str:
 
 # Japanese sentence endings: punctuation or common final forms.
 SENTENCE_END_RE = re.compile(r"(?:[。．！？!?]|です|ます|ました|でした|ません|ください|たい|ない|よね|ね|よ|か|な|だ|た)$")
-# Moans and breathing ("あっあっ", "んっ…", "はぁはぁ"): no subtitle, so nothing is sent for
-# translation. Only lines made entirely of these sounds; "あっそこ気持ちいい" is translated.
-MOAN_CHARS_RE = re.compile(
+# Interjections and breathing ("ああ", "うん…", "はぁはぁ"): no subtitle, so nothing is sent for
+# translation. Only lines made entirely of these sounds; "ああ、そうです" is translated.
+FILLER_CHARS_RE = re.compile(
     r"^[あいうえおぁぃぅぇぉんっゃゅょはひふへほアイウエオァィゥェォンッャュョハヒフヘホ"
     r"ー〜～\s、。．,.!！?？…・♡♥]+$")
 # Short words written only with those sounds that do carry meaning ("yes", "good", "no", "hey",
-# "a lie"). Back-channel sounds such as うん/ええ/へえ are treated like moans: no subtitle, no
-# translation request.
-MOAN_KEEP = {"はい", "いい", "いえ", "おい", "うそ"}
-
-
-# Sound effects written as words: kisses, licking, slurping, slapping ...
-SFX_WORDS = {"チュ", "チュッ", "チュッチュ", "チュパ", "チュパチュパ", "ジュル", "ジュルジュル", "ペロ",
-             "ペロペロ", "パンパン", "クチュ", "クチュクチュ", "ヌチャ", "ズボ", "ズボズボ", "ゴクン", "ゴックン"}
+# "a lie"). Back-channel sounds such as うん/ええ/へえ get no subtitle and no translation request.
+FILLER_KEEP = {"はい", "いい", "いえ", "おい", "うそ"}
 # Short words that still mean something when cut off with っ ("いやっ" = "no!").
-SHORT_KEEP = MOAN_KEEP | {"いや", "やだ", "だめ", "ダメ", "ヤダ", "イヤ", "もう", "ほら", "どう", "やめ", "まって"}
+SHORT_KEEP = FILLER_KEEP | {"いや", "やだ", "だめ", "ダメ", "ヤダ", "イヤ", "もう", "ほら", "どう", "やめ", "まって"}
 
 
-def is_moan(text: str) -> bool:
-    """True for lines that get no subtitle and no translation request: moans, back-channel
-    sounds (うん), sound effects (チュッ, あ゛ー) and stray English fragments ("me")."""
+def is_filler(text: str) -> bool:
+    """True for lines that get no subtitle and no translation request: interjections,
+    back-channel sounds (うん), shouts (あ゛ー), SOUND_WORDS and stray English fragments ("me")."""
     raw = re.sub(r"[\s、。．,.!！?？…・♡♥ー〜～]", "", text)
     core = re.sub(r"[っッ]", "", raw)
     if not core:
         return True
-    if core in MOAN_KEEP:
+    if core in FILLER_KEEP:
         return False
-    if MOAN_CHARS_RE.match(text):
+    if FILLER_CHARS_RE.match(text):
         return True
     plain = raw.rstrip("っッ")
-    if raw in SFX_WORDS or plain in SFX_WORDS:
+    if raw in SOUND_WORDS or plain in SOUND_WORDS:
         return True
-    if ("゛" in raw or "゜" in raw) and len(raw) <= 6:      # "あ゛ー": a voiced vowel is a scream, not a word
+    if ("゛" in raw or "゜" in raw) and len(raw) <= 6:      # "あ゛ー": a voiced vowel is a shout, not a word
         return True
-    if raw[-1] in "っッ" and len(raw) <= 3 and plain not in SHORT_KEEP:   # cut-off sound: "んっ", "チュッ"
+    if raw[-1] in "っッ" and len(raw) <= 3 and plain not in SHORT_KEEP:   # cut-off sound: "んっ", "ドッ"
         return True
     if re.fullmatch(r"[a-z]{1,3}", raw):                    # Whisper slipping into English: "me", "oh"
         return True
@@ -212,7 +206,7 @@ def words_to_lines(words: list, offset: float) -> list:
 
     for ws, we, w in words:
         w = w.strip()
-        if not w or (len(w) >= 3 and is_moan(w)):   # moans get no subtitle (1-2 char words are particles: keep)
+        if not w or (len(w) >= 3 and is_filler(w)):   # no subtitle (1-2 char words are particles: keep)
             continue
         a, b = offset + ws, offset + we
         if cur:
@@ -309,24 +303,29 @@ class Engines:
             return []
         try:
             segments = self.groq.transcribe(audio, words=True)
-        except GroqUnavailable as e:
+        except GroqBusy as e:
             raise CloudUnavailable(str(e)) from e
+        except GroqUnavailable as e:       # the same request would be refused again: stop asking
+            warning(f"YouTubeSubs: recognition refused: {e}")
+            raise RuntimeError("Groq가 음성 인식 요청을 거부했습니다") from e
         self.last_asr = "groq"
         return segments
 
     def translate_lines(self, lines: list, context: list) -> tuple:
         """Translate a window's subtitle lines. Returns (korean lines, tag per line).
 
-        Groq translates them together with earlier lines as context ("llm"); a line it
-        can't deliver now (limit, refusal) keeps its Japanese text ("ja") and is retried later.
+        Groq translates them together with earlier lines as context ("llm"). Other lines keep
+        their Japanese text for now: "ja" when Groq can't answer (limit, network), "none" when
+        it answered without a translation for the line.
         """
-        out = [None] * len(lines)
+        out, failed = [None] * len(lines), "none"
         if lines:
             try:
                 out = self.groq.translate(lines, context)
             except GroqUnavailable as e:
+                failed = "ja" if isinstance(e, GroqBusy) else "none"
                 warning(f"YouTubeSubs: Groq translation unavailable ({e}); keeping Japanese for now")
-        tags = ["llm" if t else "ja" for t in out]
+        tags = ["llm" if t else failed for t in out]
         out = [t or ja for t, ja in zip(out, lines)]
         self.last_mt = "groq:" + (self.groq.last_model.split("/")[-1] or "?")
         return out, tags
@@ -337,12 +336,13 @@ class Engines:
 @dataclass
 class Job:
     video_id: str                   # job key: YouTube id or "u_<hash>" for other sites
-    status: str = "queued"          # queued | downloading | processing | done | error
+    status: str = "queued"          # queued | downloading | processing | ready | done | error | skipped
     source_url: str = ""            # page URL given to yt-dlp
     message: str = ""
     duration: float = 0.0
     stream_input: str = ""
     viewer_off: bool = False        # the viewer turned subtitles off: no new work until polled
+    any_language: bool = False      # the viewer wants subtitles though the video is not Japanese
     media_mode: bool = False        # source_url is a stream the phone's player is playing
     referer: str = ""               # Referer header for that stream (the page origin)
     audio: Optional[np.ndarray] = None
@@ -616,7 +616,8 @@ class JobManager:
                     job.message = ""
                 elif source_url and not job.source_url:
                     job.source_url = source_url
-                if retry and job.status == "error":
+                if retry and job.status in ("error", "skipped"):
+                    job.any_language = job.any_language or job.status == "skipped"
                     job.status = "queued"
                     job.message = ""
                     job.stream_retry_at = 0.0
@@ -643,7 +644,7 @@ class JobManager:
                 and window_audio.start / SAMPLE_RATE <= working[0] + 0.01):
             data["progress"]["audio_received"] = round(
                 max(0.0, min(working[1], window_audio.received_through()) - working[0]), 1)
-        if not self.ready.is_set() and job.status not in ("done", "error"):
+        if not self.ready.is_set() and job.status not in ("done", "error", "skipped"):
             data["message"] = self.load_error or "준비 중..."
             if self.load_error:
                 data["status"] = "error"
@@ -832,6 +833,10 @@ class JobManager:
                "--match-filter", "!is_live",
                "-o", str(TMP_DIR / f"{job.video_id}.%(ext)s"),
                "--print", "after_move:filepath"]
+        if not job.any_language:
+            # Stops with exit code 101, before downloading, when the site says the video is in
+            # another language; a video without that information passes.
+            cmd += ["--break-match-filters", "language^=?ja"]
         if shutil.which("node"):
             cmd += ["--js-runtimes", "node"]
         cmd += ["--", source]
@@ -839,6 +844,14 @@ class JobManager:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         lines = [l for l in r.stdout.splitlines() if l.strip()]
         path = Path(lines[-1].strip()) if lines else None
+        if r.returncode == 101 and not job.any_language:
+            with job.lock:
+                job.status = "skipped"
+                job.message = "일본어 영상이 아님"
+            info(f"YouTubeSubs: {job.video_id} is not in Japanese; skipped")
+            return
+        if r.returncode == 0 and path is None:      # filtered out by !is_live, without an error
+            raise RuntimeError("생방송은 지원하지 않습니다")
         if r.returncode != 0 or not path or not path.exists():
             raise RuntimeError(self._download_error(r.stdout + "\n" + r.stderr))
         info(f"YouTubeSubs: {job.video_id} audio downloaded in {time.perf_counter() - t0:.1f}s")
@@ -1017,8 +1030,9 @@ class JobManager:
         if not self._is_hls(master_url):
             return {master_url: False}   # a plain media file (mp4, webm, ...)
         candidates = dict(self._master_variants(master_url, self._playlist_text(master_url, referer)))
-        if urlparse(master_url).hostname in (FIXED_VARIANT_HOST, "www." + FIXED_VARIANT_HOST):
-            candidates.setdefault(master_url.rsplit("/", 1)[0] + "/480p/video.m3u8", False)
+        variant = LOW_VARIANTS.get((urlparse(master_url).hostname or "").removeprefix("www."))
+        if variant:
+            candidates.setdefault(urljoin(master_url, variant), False)
         candidates.setdefault(master_url, False)
         return candidates
 
@@ -1184,6 +1198,8 @@ class JobManager:
         """Translate again lines kept in Japanese after Groq failed. Returns True if any got Korean.
 
         Nearest to the viewer first. When Groq still fails, waits JA_RETRY_SEC before the next try.
+        Limits and network failures are retried for as long as it takes; a line the models answered
+        JA_TRIES times without translating stays Japanese ("kept"), so it stops costing requests.
         """
         if not self.engines.cloud or time.monotonic() < job.ja_retry_at:
             return False
@@ -1193,25 +1209,31 @@ class JobManager:
                 return False
             todo = sorted(todo, key=lambda c: (c["s"] < job.want_pos - 1.0, abs(c["s"] - job.want_pos)))
             todo = sorted(todo[:JA_RETRY_BATCH], key=lambda c: c["s"])
-            before = [c for c in job.cues if c["s"] < todo[0]["s"] and c.get("q") != "ja"]
+            before = [c for c in job.cues if c["s"] < todo[0]["s"] and c.get("q") not in ("ja", "kept")]
             context = [(c["ja"], c.get("ko", "")) for c in before[-3:]]
         kos, tags = self.engines.translate_lines([c["ja"] for c in todo], context)
-        fixed = {(c["s"], c["ja"]): ko for c, ko, q in zip(todo, kos, tags) if q == "llm" and ko}
+        fixed, changed = 0, {}
+        for c, ko, tag in zip(todo, kos, tags):
+            if tag == "llm":
+                changed[id(c)] = {**c, "ko": ko, "q": "llm"}
+                fixed += 1
+            elif tag == "none":
+                tries = c.get("n", 0) + 1
+                changed[id(c)] = {**c, "n": tries, "q": "kept" if tries >= JA_TRIES else "ja"}
+        if changed:
+            with job.lock:
+                job.cues = [changed.get(id(c), c) for c in job.cues]
+            self._save(job)
         if not fixed:
             job.ja_retry_at = time.monotonic() + JA_RETRY_SEC
             return False
-        with job.lock:
-            for c in job.cues:
-                ko = fixed.get((c["s"], c["ja"]))
-                if ko is not None and c.get("q") == "ja":
-                    c["ko"], c["q"] = ko, "llm"
-        self._save(job)
-        info(f"YouTubeSubs: {job.video_id}: translated {len(fixed)} lines left in Japanese")
+        info(f"YouTubeSubs: {job.video_id}: translated {fixed} lines left in Japanese")
         return True
 
     def _process_window(self, job: Job, start: float) -> None:
         anchor = job.playback_anchor
-        first_window = anchor is None or start <= anchor + 0.05
+        # Short only where the viewer is waiting, not when filling a hole further back.
+        first_window = anchor is None or abs(start - anchor) <= 0.05
         window = 12.0 if job.stream_input and first_window else WINDOW_SEC
         end = min(start + window, job.duration)
         block_end = (int(start // BLOCK_SEC) + 1) * BLOCK_SEC
@@ -1276,18 +1298,19 @@ class JobManager:
             context = [(c["ja"], c.get("ko", "")) for c in before[-3:]]
         t1 = time.perf_counter()
         kept = []
-        moans = 0
+        fillers = 0
         for s_start, s_end, ja in sentences:
             if ja == prev_ja:  # Whisper repeated the previous sentence
                 continue
             prev_ja = ja
-            if is_moan(ja):    # no subtitle and no translation request for moans
-                moans += 1
+            if is_filler(ja):  # no subtitle and no translation request
+                fillers += 1
                 continue
             kept.append((s_start, s_end, ja))
         kos, tags = self.engines.translate_lines([ja for _, _, ja in kept], context)
-        new_cues = [{"s": round(s_start, 2), "e": round(s_end, 2), "ja": ja, "ko": ko, "q": q}
-                    for (s_start, s_end, ja), ko, q in zip(kept, kos, tags)]
+        new_cues = [{"s": round(s_start, 2), "e": round(s_end, 2), "ja": ja, "ko": ko,
+                     **({"q": "ja", "n": 1} if tag == "none" else {"q": tag})}
+                    for (s_start, s_end, ja), ko, tag in zip(kept, kos, tags)]
         tr_t = time.perf_counter() - t1
 
         with job.lock:
@@ -1301,7 +1324,7 @@ class JobManager:
         self._save(job)
         span = cut - start
         info(f"YouTubeSubs: {job.video_id} {start:7.1f}-{cut:7.1f}s: {len(new_cues)} cues"
-             f"{f' (+{moans} moans skipped)' if moans else ''} "
+             f"{f' (+{fillers} sounds skipped)' if fillers else ''} "
              f"(asr {self.engines.last_asr}, mt {self.engines.last_mt}), "
              f"audio wait {fetch_t:.1f}s + asr {asr_t:.1f}s + translate {tr_t:.1f}s for {span:.0f}s audio "
              f"({span / max(fetch_t + asr_t + tr_t, 0.01):.1f}x realtime)")
@@ -1404,9 +1427,9 @@ def lan_addresses() -> list:
 #   - add "/path": fn(handler, query) to hooks.ROUTES for extra GET endpoints;
 #   - append fn(keep_days) -> (files, bytes) to hooks.CLEANUP_HOOKS: run with the start/exit
 #     cleanup to delete the plugin's own files older than keep_days;
+#   - add words to hooks.SOUND_WORDS or hosts to hooks.LOW_VARIANTS (see hooks.py);
 #   - append fn(lines) -> str to groq_client.PROMPT_EXTRAS (text added to the translation
 #     instructions) or set groq_client.GLOSSARY_ENTRIES.
-from .hooks import SUBS_HOOKS, ROUTES, CLEANUP_HOOKS   # noqa: E402  (shared with plugins)
 
 
 def load_plugins() -> None:
@@ -1417,6 +1440,14 @@ def load_plugins() -> None:
             info(f"plugin loaded: {name}")
         except Exception as e:
             warning(f"plugin {name} failed to load: {e}")
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        """Browsers drop requests all the time (page closed, video changed): no traceback on screen."""
+        e = sys.exc_info()[1]
+        if not isinstance(e, (ConnectionError, TimeoutError)):
+            error(f"YouTubeSubs: request failed: {type(e).__name__}: {e}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1434,6 +1465,18 @@ class Handler(BaseHTTPRequestHandler):
             return True
         given = (query.get("k") or [""])[0] or self.headers.get("X-ARIA-Token", "")
         return bool(self.token) and hmac.compare_digest(given.encode(), self.token.encode())
+
+    def _from_other_page(self, page: str) -> bool:
+        """A request made by an unrelated web page rather than by the userscript.
+
+        Any page can send GETs to 127.0.0.1. The userscript's own requests carry no web origin,
+        or that of the page the subtitles are for."""
+        if (self.headers.get("Sec-Fetch-Site") == "cross-site"
+                and self.headers.get("Sec-Fetch-Mode") in ("no-cors", "navigate")):
+            return True
+        origin = self.headers.get("Origin", "")
+        return (origin.startswith(("http://", "https://")) and origin not in YOUTUBE_ORIGINS
+                and origin != page_referer(page).rstrip("/"))
 
     def _userscript(self) -> None:
         try:
@@ -1461,7 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cors(self) -> None:
         origin = self.headers.get("Origin", "")
-        if origin in ("https://www.youtube.com", "https://m.youtube.com"):
+        if origin in YOUTUBE_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Private-Network", "true")
@@ -1525,6 +1568,9 @@ class Handler(BaseHTTPRequestHandler):
                 key, source = resolved
             else:
                 self._json(400, {"error": "missing url"})
+                return
+            if self._from_other_page(page):
+                self._json(403, {"error": "forbidden", "message": "다른 웹페이지에서 온 요청입니다"})
                 return
             if (q.get("off") or ["0"])[0] == "1":
                 # The viewer turned subtitles off: stop working on this video now.
@@ -1681,7 +1727,7 @@ def main() -> None:
     # Take the port first: if another server is already running, leave its files alone
     # (no start-up cleanup, no exit cleanup) and quit.
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)   # requests wait until serve_forever
+        server = Server((HOST, PORT), Handler)   # requests wait until serve_forever
     except OSError as e:
         print("자막 서버가 이미 켜져 있습니다")
         info(f"YouTubeSubs: port {PORT} in use: {e}")

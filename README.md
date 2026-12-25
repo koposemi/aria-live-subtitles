@@ -25,6 +25,7 @@ Firefox + Tampermonkey 스크립트  ──127.0.0.1:8765──▶  Termux 안�
 
 - 켜기: Termux에서 `aria` / 끄기: Ctrl+C (Termux를 닫아도 꺼짐)
 - 영상을 재생하면 자막이 나옵니다. 화면의 동그란 버튼으로 자막을 켜고 끕니다.
+- 일본어가 아닌 유튜브 영상은 건너뜁니다. 그래도 만들려면 자막 버튼을 껐다 켭니다.
 - Tampermonkey 메뉴에서 자막 크기를 바꾸거나 일본어를 같이 볼 수 있습니다.
 - 기본은 유튜브만. 다른 사이트는 스크립트에 `// @match https://사이트주소/*` 줄을 추가합니다.
 
@@ -45,6 +46,7 @@ Firefox + Tampermonkey 스크립트  ──127.0.0.1:8765──▶  Termux 안�
 
 `ARIA_PLUGINS`로 불러온 모듈이 쓸 수 있는 연결점 (`hooks.py`, `groq_client.py`):
 `SUBS_HOOKS`(자막 요청 대신 처리), `ROUTES`(GET 경로 추가), `CLEANUP_HOOKS`(오래된 파일 정리),
+`SOUND_WORDS`(자막을 만들지 않을 효과음), `LOW_VARIANTS`(사이트별 저용량 재생목록),
 `PROMPT_EXTRAS`(번역 지시문 추가), `GLOSSARY_ENTRIES`(용어집 직접 지정).
 
 ## 업데이트 / 되돌리기
